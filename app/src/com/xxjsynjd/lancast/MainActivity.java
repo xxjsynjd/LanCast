@@ -129,6 +129,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         ui.post(new Runnable() { public void run() { overlay.setText(s); } });
     }
 
+    /** 把连接数报给无图标的 LanGuard，让它更新通知栏/磁贴 */
+    void notifyGuard(int n, String ip) {
+        try {
+            Intent i = new Intent("com.xxjsynjd.languard.CONN");
+            i.setPackage("com.xxjsynjd.languard");
+            i.putExtra("count", n);
+            i.putExtra("ip", ip);
+            sendBroadcast(i);
+        } catch (Exception ignored) {}
+    }
+
     // ---------------------------------------------------------- 设置/发现
 
     void addGear() {
@@ -274,6 +285,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         client = s;
                         if (old != null) { try { old.close(); } catch (Exception ignored) {} }
                         Log.i(TAG, "client " + s.getInetAddress());
+                        notifyGuard(1, s.getInetAddress().getHostAddress());
                         startRead(s);
                     }
                 } catch (Exception e) {
@@ -365,6 +377,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                     try { s.close(); } catch (Exception ignored) {}
                     if (client == s) {
                         client = null;
+                        notifyGuard(0, "");
                         setOverlay("LanCast 接收端\n连接已断开，等待重连 · 端口 " + PORT + "\n本机 " + localIp());
                     }
                 }
