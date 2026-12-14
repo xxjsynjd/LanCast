@@ -123,3 +123,25 @@ NSISDIR=... makensis -INPUTCHARSET UTF8 -DOUTFILE=dist/lancast-guard-win64-setup
 ```
 
 已知限制：Hello 通过 PowerShell 调 WinRT（首次约 1-2s 起进程）；CredUI 的 PAN 提示依赖系统策略；服务拉 UI 需要活动控制台会话（远程桌面断开到无人登录时不弹窗，只回 `GUARD_NEED` 后超时）。
+
+## Linux 守护（lancast-guard）
+
+与 Windows 版同职责，运行时用 systemd + polkit：
+
+- **systemd 服务**：`--install` 写 `/etc/systemd/system/lancast-guard.service`（`Restart=always`、`RestartSec=5`、`WantedBy=multi-user.target`），复制自身到 `/usr/local/bin/lancast-guard`，`daemon-reload` + `enable` + `restart`；`--uninstall` 反做。
+- **polkit 策略**：同时写 `/usr/share/polkit-1/actions/com.xxjsynjd.lancast.approve.policy`，`auth_admin`，桌面 polkit agent 会弹系统认证框（密码 / 指纹，取决于系统 PAM 配置）——这是 Linux 上对标安卓锁屏验证、Windows Hello 的等价物。
+- **协议**：UDP 15997，同 `GUARD? / GUARD_NEED / GUARD_OK|<ip> / GUARD_DENY / PING`。
+- **会话隔离**：服务是 root，验证进程降权到图形会话用户运行；polkit 的 subject 用会话里的图形进程（`pkcheck --process <pid>`），保证 agent 弹在本机活动会话。会话发现靠扫 `/proc/*/environ` 找 `DISPLAY`。
+- **白名单**：`/etc/lancast/whitelist.txt`；**日志**：`/var/log/lancast-guard.log`（非 root 前台调试自动降级到 `/tmp/lancast-guard.log`，同时进 journald）。
+
+```sh
+sudo ./lancast-guard --install      # 安装（也可直接 sudo ./lancast-guard，无参赛自动装）
+./lancast-guard --status
+sudo ./lancast-guard --uninstall
+./lancast-guard --run               # 前台调试
+journalctl -u lancast-guard -f      # 看日志
+```
+
+依赖：systemd、polkit（`pkcheck`）、图形会话里有 polkit 认证代理（GNOME/KDE/XFCE 自带）。
+
+已知限制：无人登录图形会话时不能弹认证（回 `GUARD_NEED` 后拒绝）；没有 polkit agent 的会话认证会失败；指纹是否可用取决于 `pam_fprintd` 是否启用。
