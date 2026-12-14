@@ -147,7 +147,21 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         int p = sp.getInt("port", PORT);
         boolean changed = p != port;
         port = p;
-        surfaceView.setRotation(sp.getInt("rot", 0) * 90);
+        boolean fit = sp.getBoolean("fitorient", false);
+        int rot = fit ? (getWindowManager().getDefaultDisplay().getRotation() * 90) % 360
+                      : sp.getInt("rot", 0);
+        surfaceView.setRotation((float) rot);
+        if (sp.getBoolean("immersive", false)) {
+            getWindow().getDecorView().setSystemUiVisibility(
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                            | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                            | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+                            | View.SYSTEM_UI_FLAG_LAYOUT_STABLE);
+        } else {
+            getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_VISIBLE);
+        }
         overlay.setVisibility(sp.getBoolean("status", true) ? View.VISIBLE : View.GONE);
         int vol = sp.getInt("vol", 100);
         if (audio != null && audio.track != null) audio.track.setVolume(vol / 100f);
@@ -158,6 +172,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         try { if (server != null) server.close(); } catch (Exception ignored) {}
         server = null;
         startAccept();
+    }
+
+    @Override
+    protected void onUserLeaveHint() {
+        super.onUserLeaveHint();
+        if (sp != null && sp.getBoolean("pip", false)) {
+            try {
+                if (Build.VERSION.SDK_INT >= 26 && getPackageManager()
+                        .hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+                    enterPictureInPictureMode();
+                }
+            } catch (Exception ignored) {}
+        }
     }
 
     @Override
@@ -174,18 +201,19 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 if (!(surfaceView.getLayoutParams() instanceof FrameLayout.LayoutParams)) return;
                 FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) surfaceView.getLayoutParams();
                 int cw = root.getWidth(), ch = root.getHeight();
+                float sc = Math.max(50, Math.min(200, sp.getInt("scale", 100))) / 100f;
                 if (mode == 0 || cw == 0 || ch == 0 || w == 0 || h == 0) {
                     lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
                     lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
                     lp.gravity = Gravity.TOP | Gravity.START;
                 } else if (mode == 1) {
-                    float k = Math.min(cw / (float) w, ch / (float) h);
+                    float k = Math.min(cw / (float) w, ch / (float) h) * sc;
                     lp.width = (int) (w * k);
                     lp.height = (int) (h * k);
                     lp.gravity = Gravity.CENTER;
                 } else {
-                    lp.width = w;
-                    lp.height = h;
+                    lp.width = (int) (w * sc);
+                    lp.height = (int) (h * sc);
                     lp.gravity = Gravity.CENTER;
                 }
                 surfaceView.setLayoutParams(lp);
