@@ -74,6 +74,21 @@ public class SettingsActivity extends Activity {
         addRow("局域网可见（供插件扫描）", sp.getBoolean("visible", true) ? "开" : "关", new View.OnClickListener() {
             public void onClick(View v) { toggle("visible", sp.getBoolean("visible", true)); }
         });
+        addRow("显示缩放（Termux:X11 的 scaled）", sp.getInt("scale", 100) + " %", new View.OnClickListener() {
+            public void onClick(View v) { input("缩放百分比 50-200", "scale", String.valueOf(sp.getInt("scale", 100)), true); }
+        });
+        addRow("跟随屏幕方向自适应", sp.getBoolean("fitorient", false) ? "开（忽略旋转项）" : "关（用上面的旋转值）", new View.OnClickListener() {
+            public void onClick(View v) { toggle("fitorient", sp.getBoolean("fitorient", false)); }
+        });
+        addRow("返回时进入画中画（PiP）", sp.getBoolean("pip", false) ? "开" : "关", new View.OnClickListener() {
+            public void onClick(View v) { toggle("pip", sp.getBoolean("pip", false)); }
+        });
+        addRow("沉浸式全屏（隐藏状态栏/导航栏）", sp.getBoolean("immersive", false) ? "开" : "关", new View.OnClickListener() {
+            public void onClick(View v) { toggle("immersive", sp.getBoolean("immersive", false)); }
+        });
+        addRow("检查更新", "当前版本 " + verName() + "（从 GitHub Releases 查）", new View.OnClickListener() {
+            public void onClick(View v) { checkUpdate(); }
+        });
         addRow("恢复默认", "全部参数回到出厂值", new View.OnClickListener() {
             public void onClick(View v) {
                 sp.edit().clear().apply();
@@ -161,6 +176,81 @@ public class SettingsActivity extends Activity {
                     }
                 })
                 .show();
+    }
+
+    String verName() {
+        try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+        catch (Exception e) { return "?"; }
+    }
+
+    void show(String t, String m) {
+        new AlertDialog.Builder(this).setTitle(t).setMessage(m).setPositiveButton("好", null).show();
+    }
+
+    void checkUpdate() {
+        final AlertDialog d = new AlertDialog.Builder(this).setTitle("检查更新")
+                .setMessage("正在查询 GitHub Releases…").setCancelable(true).show();
+        new Thread(new Runnable() {
+            public void run() {
+                String lt = null;
+                try {
+                    java.net.HttpURLConnection c = (java.net.HttpURLConnection)
+                            new java.net.URL("https://api.github.com/repos/xxjsynjd/LanCast/releases/latest").openConnection();
+                    c.setConnectTimeout(8000);
+                    c.setReadTimeout(8000);
+                    c.setRequestProperty("User-Agent", "LanCast");
+                    if (c.getResponseCode() == 200) {
+                        java.io.BufferedReader br = new java.io.BufferedReader(
+                                new java.io.InputStreamReader(c.getInputStream()));
+                        StringBuilder sb = new StringBuilder();
+                        String l;
+                        while ((l = br.readLine()) != null) sb.append(l);
+                        br.close();
+                        java.util.regex.Matcher m = java.util.regex.Pattern
+                                .compile("LanCast-Receiver-([0-9.]+)\\.apk").matcher(sb.toString());
+                        if (m.find()) lt = m.group(1);
+                    }
+                } catch (Exception ignored) {}
+                final String latest = lt;
+                runOnUiThread(new Runnable() {
+                    public void run() {
+                        d.dismiss();
+                        final String cur = verName();
+                        if (latest == null) {
+                            show("检查失败", "拿不到更新信息，检查网络后重试。");
+                        } else if (compare(latest, cur) > 0) {
+                            new AlertDialog.Builder(SettingsActivity.this)
+                                    .setTitle("发现新版本 " + latest)
+                                    .setMessage("当前 " + cur + "，远端 " + latest + "。")
+                                    .setPositiveButton("去下载", new DialogInterface.OnClickListener() {
+                                        public void onClick(DialogInterface dd, int w) {
+                                            startActivity(new android.content.Intent(
+                                                    android.content.Intent.ACTION_VIEW,
+                                                    android.net.Uri.parse("https://github.com/xxjsynjd/LanCast/releases/latest")));
+                                        }
+                                    })
+                                    .setNegativeButton("稍后", null)
+                                    .show();
+                        } else {
+                            show("已是最新", "当前 " + cur + "，远端 " + latest + "。");
+                        }
+                    }
+                });
+            }
+        }, "upd").start();
+    }
+
+    /** 数字版本比较：1.0.5 > 1.0.4 */
+    int compare(String a, String b) {
+        String[] x = a.split("\\.");
+        String[] y = b.split("\\.");
+        for (int i = 0; i < Math.max(x.length, y.length); i++) {
+            int p = 0, q = 0;
+            try { p = i < x.length ? Integer.parseInt(x[i]) : 0; } catch (Exception ignored) {}
+            try { q = i < y.length ? Integer.parseInt(y[i]) : 0; } catch (Exception ignored) {}
+            if (p != q) return p - q;
+        }
+        return 0;
     }
 
     void toggle(String key, boolean cur) {
