@@ -86,6 +86,8 @@ typedef struct {
 	char shm_name[64];
 	bool use_shm;
 	bool verbose;
+	bool audio;
+	uint32_t audio_sr, audio_ch;
 
 	obs_output_t *output;
 	lc_sock sock;
@@ -226,6 +228,33 @@ static bool lc_write_all(lc_ctx *c, const uint8_t *buf, size_t len)
 	return true;
 }
 
+/* ---------------------------------------------------------------- 入队 */
+
+/* type: 1=视频帧 2=视频配置(SPS/PPS) 3=音频帧(AAC/ADTS) 4=音频配置(ASC) */
+static void lc_enqueue(lc_ctx *c, uint32_t type, const uint8_t *data, size_t size,
+		       uint64_t pts, bool key, uint16_t w, uint16_t h)
+{
+	lc_lock(c->ring_lock);
+	if (c->wr_seq - c->rd_seq >= LC_SLOTS) {
+		c->rd_seq++;
+		c->dropped++;
+	}
+	lc_slot *s = &c->ring[c->wr_idx];
+	s->seq = c->wr_seq;
+	s->type = type;
+	s->size = (uint32_t)(size > LC_SLOT_BYTES ? LC_SLOT_BYTES : size);
+	s->flags = key ? 1 : 0;
+	s->w = w;
+	s->h = h;
+	s->fps = c->fps;
+	s->pts = pts;
+	memcpy(s->data, data, s->size);
+	c->wr_idx = (c->wr_idx + 1) % LC_SLOTS;
+	c->wr_seq++;
+	lc_cond_signal(c->ring_cond);
+	lc_unlock(c->ring_lock);
+}
+
 /* ---------------------------------------------------------------- 线程 */
 
 static void lc_worker(lc_ctx *c)
@@ -312,7 +341,7 @@ static void lc_thread_stop(lc_ctx *c)
 static const char *lc_get_name(void *unused)
 {
 	UNUSED_PARAMETER(unused);
-	return "LanCast 局域网直推（H.264）";
+	return "LanCast 局域网直推（H.264 + AAC）";
 }
 
 static void *lc_create(obs_data_t *settings, obs_output_t *output)
@@ -325,6 +354,7 @@ static void *lc_create(obs_data_t *settings, obs_output_t *output)
 	c->output = output;
 	obs_data_set_default_int(settings, "port", 15999);
 	obs_data_set_default_bool(settings, "shm", true);
+	obs_data_set_default_bool(settings, "audio", true);
 	obs_data_set_default_string(settings, "shm_name", "LanCastFrame");
 	blog(LOG_INFO, "[lancast] create, ring=%u bytes", (unsigned)(sizeof(lc_slot) * LC_SLOTS));
 	return c;
@@ -358,6 +388,7 @@ static void lc_update(void *data, obs_data_t *settings)
 	const char *sn = obs_data_get_string(settings, "shm_name");
 	if (sn && *sn)
 		snprintf(c->shm_name, sizeof c->shm_name, "%s", sn);
+	c->audio = obs_data_get_bool(settings, "audio");
 }
 
 static bool lc_start(void *data)
@@ -373,6 +404,13 @@ static bool lc_start(void *data)
 	if (!obs_output_initialize_encoders(c->output, 0))
 		return false;
 
+	c->rd_seq = 0;
+	c->wr_seq = 0;
+	c->wr_idx = 0;
+	c->frames = 0;
+	c->total_bytes = 0;
+	c->dropped = 0;
+
 	struct obs_video_info ovi;
 	if (obs_get_video_info(&ovi)) {
 		c->width = ovi.base_width;
@@ -385,20 +423,21 @@ static bool lc_start(void *data)
 		uint8_t *extra = NULL;
 		size_t extra_size = 0;
 		if (obs_encoder_get_extra_data(e, &extra, &extra_size) && extra && extra_size) {
-			lc_lock(c->ring_lock);
-			lc_slot *s = &c->ring[c->wr_idx];
-			s->seq = c->wr_seq;
-			s->type = 2; /* SPS/PPS，先给接收端配解码器 */
-			s->size = (uint32_t)(extra_size > LC_SLOT_BYTES ? LC_SLOT_BYTES : extra_size);
-			memcpy(s->data, extra, s->size);
-			s->w = (uint16_t)c->width;
-			s->h = (uint16_t)c->height;
-			s->fps = c->fps;
-			s->pts = 0;
-			c->wr_idx = (c->wr_idx + 1) % LC_SLOTS;
-			c->wr_seq++;
-			lc_cond_signal(c->ring_cond);
-			lc_unlock(c->ring_lock);
+			lc_enqueue(c, 2, extra, extra_size, 0, true, (uint16_t)c->width,
+				   (uint16_t)c->height);
+		}
+	}
+
+	if (c->audio) {
+		obs_encoder_t *ae = obs_output_get_audio_encoder(c->output, 0);
+		if (ae) {
+			uint8_t *aex = NULL;
+			size_t aex_size = 0;
+			if (obs_encoder_get_extra_data(ae, &aex, &aex_size) && aex && aex_size)
+				lc_enqueue(c, 4, aex, aex_size, 0, true, 0, 0);
+			blog(LOG_INFO, "[lancast] 音频通路已开");
+		} else {
+			blog(LOG_WARNING, "[lancast] 没拿到音频编码器，本次只推画面");
 		}
 	}
 
@@ -409,13 +448,6 @@ static bool lc_start(void *data)
 		else
 			blog(LOG_WARNING, "[lancast] 共享内存映射失败 %s", c->shm_name);
 	}
-
-	c->rd_seq = 0;
-	c->wr_seq = 0;
-	c->wr_idx = 0;
-	c->frames = 0;
-	c->total_bytes = 0;
-	c->dropped = 0;
 
 	if (!lc_connect(c)) {
 		blog(LOG_ERROR, "[lancast] 连不上 %s:%ld", c->ip, c->port);
@@ -449,10 +481,20 @@ static void lc_stop(void *data, uint64_t ts)
 static void lc_encoded(void *data, struct encoder_packet *pkt)
 {
 	lc_ctx *c = data;
-	if (!pkt || pkt->type != OBS_ENCODER_VIDEO || !pkt->data || !pkt->size)
+	if (!pkt || !pkt->data || !pkt->size)
 		return;
 
-	/* 1) 命名共享内存：外部进程可零成本读最近一帧 */
+	/* 音频：ADTS 裸帧直接进队列，和视频走同一条 TCP、同一个 worker */
+	if (pkt->type == OBS_ENCODER_AUDIO) {
+		if (!c->audio)
+			return;
+		lc_enqueue(c, 3, pkt->data, pkt->size, (uint64_t)pkt->pts, false, 0, 0);
+		return;
+	}
+	if (pkt->type != OBS_ENCODER_VIDEO)
+		return;
+
+	/* 1) 命名共享内存：外部进程可零成本读最近一帧（只镜像视频） */
 	if (c->shm) {
 		uint8_t *p = c->shm;
 		uint64_t *seq = (uint64_t *)p;
@@ -470,26 +512,8 @@ static void lc_encoded(void *data, struct encoder_packet *pkt)
 	}
 
 	/* 2) 环形缓冲 */
-	lc_lock(c->ring_lock);
-	if (c->wr_seq - c->rd_seq >= LC_SLOTS) {
-		/* 满：丢最旧，保证新帧不憋死 */
-		c->rd_seq++;
-		c->dropped++;
-	}
-	lc_slot *s = &c->ring[c->wr_idx];
-	s->seq = c->wr_seq;
-	s->type = 1;
-	s->size = (uint32_t)(pkt->size > LC_SLOT_BYTES ? LC_SLOT_BYTES : pkt->size);
-	s->flags = pkt->keyframe ? 1 : 0;
-	s->w = (uint16_t)c->width;
-	s->h = (uint16_t)c->height;
-	s->fps = c->fps;
-	s->pts = (uint64_t)pkt->pts;
-	memcpy(s->data, pkt->data, s->size);
-	c->wr_idx = (c->wr_idx + 1) % LC_SLOTS;
-	c->wr_seq++;
-	lc_cond_signal(c->ring_cond);
-	lc_unlock(c->ring_lock);
+	lc_enqueue(c, 1, pkt->data, pkt->size, (uint64_t)pkt->pts, pkt->keyframe,
+		   (uint16_t)c->width, (uint16_t)c->height);
 }
 
 static uint64_t lc_bytes(void *data)
@@ -512,6 +536,7 @@ static obs_properties_t *lc_props(void *data)
 	obs_properties_t *p = obs_properties_create();
 	obs_properties_add_text(p, "ip", "大屏 IP（安卓接收端地址）", OBS_TEXT_DEFAULT);
 	obs_properties_add_int(p, "port", "端口（APP 默认 15999）", 1, 65535, 1);
+	obs_properties_add_bool(p, "audio", "同时传音频（AAC，与画面同一条连接）");
 	obs_properties_add_bool(p, "shm", "把最近一帧镜像到命名共享内存");
 	obs_properties_add_text(p, "shm_name", "共享内存名（Windows 全局对象 / POSIX 名字）",
 				OBS_TEXT_DEFAULT);
@@ -523,12 +548,13 @@ static void lc_defaults(obs_data_t *s)
 	obs_data_set_default_string(s, "ip", "");
 	obs_data_set_default_int(s, "port", 15999);
 	obs_data_set_default_bool(s, "shm", true);
+	obs_data_set_default_bool(s, "audio", true);
 	obs_data_set_default_string(s, "shm_name", "LanCastFrame");
 }
 
 struct obs_output_info lancast_h264_info = {
 	.id = "lancast_h264",
-	.flags = OBS_OUTPUT_VIDEO | OBS_OUTPUT_ENCODED,
+	.flags = OBS_OUTPUT_VIDEO | OBS_OUTPUT_AUDIO | OBS_OUTPUT_ENCODED,
 	.get_name = lc_get_name,
 	.create = lc_create,
 	.destroy = lc_destroy,
@@ -541,6 +567,7 @@ struct obs_output_info lancast_h264_info = {
 	.get_total_bytes = lc_bytes,
 	.get_dropped_frames = lc_dropped,
 	.encoded_video_codecs = "h264",
+	.encoded_audio_codecs = "aac",
 	.protocols = "file",
 };
 

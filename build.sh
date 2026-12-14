@@ -77,8 +77,8 @@ fi
 "$BT/apksigner" sign \
   --ks "$KS" --ks-pass pass:camstream --key-pass pass:camstream \
   --ks-key-alias camstream \
-  --out "$OUT/LanCast-Receiver-1.0.0.apk" \
+  --out "$OUT/LanCast-Receiver-1.0.1.apk" \
   "$WORK/aligned.apk"
 
-"$BT/apksigner" verify --print-certs "$OUT/LanCast-Receiver-1.0.0.apk" | head -3
-ls -lh "$OUT/LanCast-Receiver-1.0.0.apk" | awk '{print "产出：" $9 "  " $5}'
+"$BT/apksigner" verify --print-certs "$OUT/LanCast-Receiver-1.0.1.apk" | head -3
+ls -lh "$OUT/LanCast-Receiver-1.0.1.apk" | awk '{print "产出：" $9 "  " $5}'

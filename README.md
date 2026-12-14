@@ -24,6 +24,7 @@ OBS 编码器(H.264) ──► lan-cast 输出插件 ──► 8槽环形缓冲 
                                                          安卓 APP(SurfaceView + MediaCodec 硬解)
 ```
 
+- 音频同链路：AAC 帧与视频帧共用一个环形缓冲、一个 worker，不需要额外 socket 锁。
 - Windows 侧**零监听**：插件只 `connect()`，从不 `bind/listen`。
 - 帧在发出前只是一次 `memcpy` 进环形缓冲，同时镜像到命名共享内存，别的进程可以直接读最新帧。
 - 链路束窄时插件按队列深度自动降级：原始帧模式 → H.264 模式（当前实现以 H.264 为主，裸帧模式留接口）。
@@ -34,7 +35,7 @@ OBS 编码器(H.264) ──► lan-cast 输出插件 ──► 8槽环形缓冲 
 |---|---|---|
 | 0 | magic | `0x5453434C`（"LCST"）|
 | 4 | ver | 1 |
-| 5 | type | 1=H.264 帧，2=SPS/PPS 预投 |
+| 5 | type | 1=H.264 视频帧，2=SPS/PPS 预投，3=AAC 音频帧，4=音频配置（ASC）|
 | 6 | flags | bit0=关键帧 |
 | 7 | rsv | |
 | 8 | frame_id | 递增 |
@@ -46,7 +47,9 @@ OBS 编码器(H.264) ──► lan-cast 输出插件 ──► 8槽环形缓冲 
 | 24 | pts | i64（ns）|
 | 30 | rsv3 | u16 |
 
-payload 为裸 H.264 Annex-B（OBS 的 x264 输出），无容器、无封装。
+payload 为裸 H.264 Annex-B（OBS 的 x264 输出），音频为 AAC 裸帧，两者共用一条 TCP 连接、同一个发送 worker，p ts 同源于 OBS 时钟。
+
+音频走 `type=4` 先发 AudioSpecificConfig（`obs_encoder_get_extra_data`），接收端据此设 `csd-0` 走 raw AAC 模式；万一没收到 ASC，接收端会检测 `FF Fx` 头自动切 ADTS 模式。
 
 ## 用法
 

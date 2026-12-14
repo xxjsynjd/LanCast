@@ -24,6 +24,11 @@ import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
 import java.util.Locale;
+import java.util.concurrent.LinkedBlockingQueue;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioTrack;
+import android.os.Build;
 
 /**
  * LanCast 安卓接收端：只收不发。
@@ -46,6 +51,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     Thread readThread;
     volatile Socket client;
     Decoder decoder;
+    AudioPlayer audio;
     PowerManager.WakeLock wake;
     Handler ui = new Handler(Looper.getMainLooper());
     long statT0, statBytes, statFrames;
@@ -171,6 +177,17 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                             decoder = new Decoder(surface, w, h);
                             decoder.setCsd(copyOf(buf, size));
                             Log.i(TAG, "csd " + size + "B " + w + "x" + h);
+                            continue;
+                        }
+                        if (type == 4) { // 音频配置 ASC
+                            if (audio == null) audio = new AudioPlayer();
+                            audio.setAsc(copyOf(buf, size));
+                            Log.i(TAG, "asc " + size + "B");
+                            continue;
+                        }
+                        if (type == 3) { // AAC 帧
+                            if (audio == null) audio = new AudioPlayer();
+                            audio.push(copyOf(buf, size));
                             continue;
                         }
                         if (type != 1) continue;
@@ -328,6 +345,158 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
     }
 
+
+    // ---------------------------------------------------------- 音频
+
+    /** AAC 解码 + AudioTrack 播放，独立线程，不拖慢读循环 */
+    class AudioPlayer {
+        MediaCodec codec;
+        AudioTrack track;
+        byte[] asc;
+        boolean rawMode;
+        int sr = 48000, ch = 2;
+        final LinkedBlockingQueue<byte[]> q = new LinkedBlockingQueue<>(40);
+        Thread th;
+        volatile boolean run = true;
+        volatile long frames;
+
+        AudioPlayer() {
+            th = new Thread(new Runnable() {
+                public void run() { loop(); }
+            }, "audio");
+            th.start();
+        }
+
+        void setAsc(byte[] a) {
+            asc = a;
+            rawMode = true;
+            parseAsc(a);
+            configure();
+        }
+
+        void parseAsc(byte[] a) {
+            if (a == null || a.length < 2) return;
+            int sf = ((a[0] & 0x07) << 1) | ((a[1] >> 7) & 1);
+            int cfg = (a[1] >> 3) & 0x0F;
+            sr = freq(sf);
+            ch = (cfg >= 1 && cfg <= 6) ? cfg : 2;
+            // 有 HE-AAC 时栈上会翻倍，这里保持标称值
+        }
+
+        int freq(int idx) {
+            int[] t = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+                    16000, 12000, 11025, 8000, 7350};
+            return (idx >= 0 && idx < t.length) ? t[idx] : 48000;
+        }
+
+        /** 从 ADTS 头取采样率/声道（没有 ASC 的兜底） */
+        void parseAdts(byte[] f) {
+            if (f == null || f.length < 4) return;
+            if ((f[0] & 0xFF) != 0xFF || (f[1] & 0xF0) != 0xF0) return;
+            int sf = ((f[2] >> 2) & 0x0F);
+            int cfg = ((f[2] & 0x01) << 2) | ((f[3] >> 6) & 0x03);
+            sr = freq(sf);
+            ch = (cfg >= 1 && cfg <= 6) ? cfg : 2;
+        }
+
+        synchronized void configure() {
+            if (codec != null) return;
+            try {
+                MediaFormat fmt = MediaFormat.createAudioFormat("audio/mp4a-latm", sr, ch);
+                if (rawMode && asc != null) fmt.setByteBuffer("csd-0", ByteBuffer.wrap(asc));
+                if (Build.VERSION.SDK_INT >= 23) {
+                    fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
+                }
+                codec = MediaCodec.createDecoderByType("audio/mp4a-latm");
+                codec.configure(fmt, null, null, 0);
+                codec.start();
+
+                int min = AudioTrack.getMinBufferSize(sr,
+                        ch == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO,
+                        AudioFormat.ENCODING_PCM_16BIT);
+                int buf = Math.max(min * 4, 512 * 1024);
+                track = new AudioTrack(AudioManager.STREAM_MUSIC, sr,
+                        ch == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO,
+                        AudioFormat.ENCODING_PCM_16BIT, buf, AudioTrack.MODE_STREAM);
+                track.play();
+                Log.i(TAG, "audio " + sr + "Hz " + ch + "ch raw=" + rawMode);
+            } catch (Exception e) {
+                Log.e(TAG, "audio cfg: " + e);
+                try { if (codec != null) codec.release(); } catch (Exception ignored) {}
+                codec = null;
+                try { if (track != null) track.release(); } catch (Exception ignored) {}
+                track = null;
+            }
+        }
+
+        void push(byte[] f) {
+            if (!q.offer(f)) { q.poll(); q.offer(f); }
+        }
+
+        void loop() {
+            MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
+            while (run) {
+                byte[] f = null;
+                try { f = q.poll(20, java.util.concurrent.TimeUnit.MILLISECONDS); } catch (Exception ignored) {}
+                if (f == null) {
+                    if (codec != null) drain(bi);
+                    continue;
+                }
+                if (codec == null) {
+                    if (!rawMode) parseAdts(f);   // ADTS 兜底
+                    configure();
+                    if (codec == null) continue;
+                }
+                try {
+                    int idx = codec.dequeueInputBuffer(5 * 1000);
+                    if (idx >= 0) {
+                        ByteBuffer in = codec.getInputBuffer(idx);
+                        if (in != null && f.length <= in.capacity()) {
+                            in.clear();
+                            in.put(f, 0, f.length);
+                            codec.queueInputBuffer(idx, 0, f.length, frames * 1000L, 0);
+                            frames++;
+                        } else {
+                            codec.queueInputBuffer(idx, 0, 0, frames * 1000L, 0);
+                        }
+                    }
+                    drain(bi);
+                } catch (Exception e) {
+                    Log.e(TAG, "audio push: " + e);
+                }
+            }
+        }
+
+        void drain(MediaCodec.BufferInfo bi) {
+            try {
+                while (true) {
+                    int oi = codec.dequeueOutputBuffer(bi, 0);
+                    if (oi >= 0) {
+                        ByteBuffer out = codec.getOutputBuffer(oi);
+                        if (out != null && bi.size > 0) {
+                            byte[] pcm = new byte[bi.size];
+                            out.position(bi.offset);
+                            out.get(pcm, 0, bi.size);
+                            if (track != null) track.write(pcm, 0, pcm.length);
+                        }
+                        codec.releaseOutputBuffer(oi, false);
+                    } else if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        Log.i(TAG, "audio out fmt " + codec.getOutputFormat());
+                    } else {
+                        break;
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+
+        void release() {
+            run = false;
+            try { if (th != null) th.interrupt(); } catch (Exception ignored) {}
+            try { if (codec != null) { codec.stop(); codec.release(); } } catch (Exception ignored) {}
+            try { if (track != null) { track.stop(); track.release(); } } catch (Exception ignored) {}
+        }
+    }
+
     // ---------------------------------------------------------- Surface
 
     @Override
@@ -350,6 +519,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         running = false;
         try { if (client != null) client.close(); } catch (Exception ignored) {}
         try { if (decoder != null) decoder.release(); } catch (Exception ignored) {}
+        try { if (audio != null) audio.release(); } catch (Exception ignored) {}
         if (wake != null && wake.isHeld()) wake.release();
         super.onDestroy();
     }
