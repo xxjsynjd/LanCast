@@ -77,8 +77,8 @@ fi
 "$BT/apksigner" sign \
   --ks "$KS" --ks-pass pass:camstream --key-pass pass:camstream \
   --ks-key-alias camstream \
-  --out "$OUT/LanGuard-1.0.4.apk" \
+  --out "$OUT/LanGuard-1.0.5.apk" \
   "$WORK/aligned.apk"
 
-"$BT/apksigner" verify --print-certs "$OUT/LanGuard-1.0.4.apk" | head -3
-ls -lh "$OUT/LanGuard-1.0.4.apk" | awk '{print "产出：" $9 "  " $5}'
+"$BT/apksigner" verify --print-certs "$OUT/LanGuard-1.0.5.apk" | head -3
+ls -lh "$OUT/LanGuard-1.0.5.apk" | awk '{print "产出：" $9 "  " $5}'
