@@ -44,14 +44,14 @@ public class LanGuardService extends Service {
             return new Notification.Builder(this, "lg")
                     .setContentTitle("LanCast 守护运行中")
                     .setContentText("收到连接请求时会弹锁屏验证")
-                    .setSmallIcon(android.R.drawable.ic_lock_lock)
+                    .setSmallIcon(R.mipmap.ic_launcher)
                     .setOngoing(true)
                     .build();
         }
         Notification.Builder b = new Notification.Builder(this);
         b.setContentTitle("LanCast 守护运行中");
         b.setContentText("收到连接请求时会弹锁屏验证");
-        b.setSmallIcon(android.R.drawable.ic_lock_lock);
+        b.setSmallIcon(R.mipmap.ic_launcher);
         b.setOngoing(true);
         return b.build();
     }
