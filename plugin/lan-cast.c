@@ -46,6 +46,10 @@ typedef int lc_sock;
 #define LC_INVALID (-1)
 #endif
 
+#define LC_DISC_PORT 15998
+#define LC_GUARD_PORT 15997
+#define LC_MAX_DEV 16
+
 #define LC_SLOTS 8
 #define LC_SLOT_BYTES (1024 * 1024)
 #define LC_SHM_BYTES (1024 * 1024)
@@ -81,6 +85,12 @@ typedef struct {
 } lc_slot;
 
 typedef struct {
+	char name[48];
+	char ip[24];
+	long port;
+} lc_dev;
+
+typedef struct {
 	char ip[64];
 	long port;
 	char shm_name[64];
@@ -107,6 +117,10 @@ typedef struct {
 
 	volatile bool thread_run;
 	void *thread;         /* pthread_t / HANDLE */
+
+	lc_dev devs[LC_MAX_DEV];
+	int ndev;
+	obs_data_t *settings;
 
 	uint64_t total_bytes;
 	uint32_t frames;
@@ -171,7 +185,151 @@ static void *lc_shm_open(const char *name, size_t bytes)
 #endif
 }
 
+/* ------------------------------------------------------------ 局域网发现 */
+
+
+static void lc_set_nonblock(lc_sock s)
+{
+#ifdef _WIN32
+	unsigned long one = 1;
+	ioctlsocket(s, FIONBIO, &one);
+#else
+	int fl = fcntl(s, F_GETFL, 0);
+	fcntl(s, F_SETFL, fl | O_NONBLOCK);
+#endif
+}
+
+static void lc_sleep_ms(int ms)
+{
+#ifdef _WIN32
+	Sleep(ms);
+#else
+	usleep(ms * 1000);
+#endif
+}
+
+/* 广播 LANCAST? 到 15998，收两秒应答：LANCAST_OK|名字|IP|端口 */
+static int lc_discover(lc_ctx *c)
+{
+#ifdef _WIN32
+	WSADATA w;
+	WSAStartup(MAKEWORD(2, 2), &w);
+#endif
+	c->ndev = 0;
+	lc_sock s = socket(AF_INET, SOCK_DGRAM, 0);
+	if (s == LC_INVALID)
+		return 0;
+	int one = 1;
+	setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const char *)&one, sizeof one);
+	struct sockaddr_in to;
+	memset(&to, 0, sizeof to);
+	to.sin_family = AF_INET;
+	to.sin_port = htons(LC_DISC_PORT);
+	to.sin_addr.s_addr = 0xFFFFFFFFu;
+	const char *msg = "LANCAST?";
+	sendto(s, msg, (int)strlen(msg), 0, (struct sockaddr *)&to, sizeof to);
+
+	lc_set_nonblock(s);
+	char buf[300];
+	int loops = 0;
+	while (loops < 200 && c->ndev < LC_MAX_DEV) {
+		struct sockaddr_in from;
+		int fl = sizeof from;
+		int n = recvfrom(s, buf, sizeof buf - 1, 0, (struct sockaddr *)&from, &fl);
+		if (n <= 0) {
+			lc_sleep_ms(10);
+			loops++;
+			continue;
+		}
+		buf[n] = 0;
+		if (strncmp(buf, "LANCAST_OK", 10) != 0)
+			continue;
+		char name[48] = "", ip[24] = "";
+		long port = 15999;
+		char *t = buf + 10;
+		if (*t == '|')
+			t++;
+		sscanf(t, "%47[^|]|%23[^|]|%ld", name, ip, &port);
+		if (!ip[0])
+			snprintf(ip, sizeof ip, "%s", inet_ntoa(from.sin_addr));
+		int dup = 0;
+		for (int i = 0; i < c->ndev; i++)
+			if (strcmp(c->devs[i].ip, ip) == 0)
+				dup = 1;
+		if (dup)
+			continue;
+		lc_dev *d = &c->devs[c->ndev++];
+		snprintf(d->name, sizeof d->name, "%s", name[0] ? name : ip);
+		snprintf(d->ip, sizeof d->ip, "%s", ip);
+		d->port = port;
+		blog(LOG_INFO, "[lancast] 发现接收端 %s (%s:%ld)", d->name, d->ip, d->port);
+	}
+	lc_close(s);
+	return c->ndev;
+}
+
+/* ------------------------------------------------------------ 守护配对 */
+
+/* 向目标机的守护 APP 申请授权：GUARD? → GUARD_NEED → GUARD_OK / GUARD_DENY
+   返回 1=已授权 0=被拒 -1=无守护或超时 */
+static int lc_pair(lc_ctx *c, int wait_ms, const char *ip_override)
+{
+#ifdef _WIN32
+	WSADATA w;
+	WSAStartup(MAKEWORD(2, 2), &w);
+#endif
+	const char *ip = (ip_override && ip_override[0]) ? ip_override : c->ip;
+	if (!ip[0])
+		return -1;
+	lc_sock s = socket(AF_INET, SOCK_DGRAM, 0);
+	if (s == LC_INVALID)
+		return -1;
+	struct sockaddr_in to;
+	memset(&to, 0, sizeof to);
+	to.sin_family = AF_INET;
+	to.sin_port = htons(LC_GUARD_PORT);
+	if (inet_pton(AF_INET, ip, &to.sin_addr) != 1) {
+		struct hostent *he = gethostbyname(ip);
+		if (!he) {
+			lc_close(s);
+			return -1;
+		}
+		memcpy(&to.sin_addr, he->h_addr, 4);
+	}
+	const char *msg = "GUARD?";
+	sendto(s, msg, (int)strlen(msg), 0, (struct sockaddr *)&to, sizeof to);
+	lc_set_nonblock(s);
+
+	int need = 0, result = -1;
+	char buf[128];
+	int waited = 0;
+	while (waited < wait_ms) {
+		int fl = sizeof to;
+		int n = recvfrom(s, buf, sizeof buf - 1, 0, (struct sockaddr *)&to, &fl);
+		if (n > 0) {
+			buf[n] = 0;
+			if (strncmp(buf, "GUARD_NEED", 10) == 0) {
+				need = 1;
+				blog(LOG_INFO, "[lancast] 守护要求验证锁屏密码，等待用户在平板上确认");
+			} else if (strncmp(buf, "GUARD_OK", 8) == 0) {
+				result = 1;
+				break;
+			} else if (strncmp(buf, "GUARD_DENY", 10) == 0) {
+				result = 0;
+				break;
+			}
+		}
+		lc_sleep_ms(20);
+		waited += 20;
+	}
+	lc_close(s);
+	if (!need && result < 0)
+		return -1; /* 没守护，不必拦 */
+	return result;
+}
+
 /* ---------------------------------------------------------------- 发送 */
+
 
 static bool lc_connect(lc_ctx *c)
 {
@@ -352,6 +510,7 @@ static void *lc_create(obs_data_t *settings, obs_output_t *output)
 	c->ring_cond = lc_cond_new();
 	c->port = 15999;
 	c->output = output;
+	c->settings = settings;
 	obs_data_set_default_int(settings, "port", 15999);
 	obs_data_set_default_bool(settings, "shm", true);
 	obs_data_set_default_bool(settings, "audio", true);
@@ -381,8 +540,14 @@ static void lc_destroy(void *data)
 static void lc_update(void *data, obs_data_t *settings)
 {
 	lc_ctx *c = data;
-	const char *ip = obs_data_get_string(settings, "ip");
+	const char *tg = obs_data_get_string(settings, "target");
+	const char *ip = (tg && tg[0]) ? tg : obs_data_get_string(settings, "ip");
 	snprintf(c->ip, sizeof c->ip, "%s", ip ? ip : "");
+	if (ip && ip[0]) {
+		for (int i = 0; i < c->ndev; i++)
+			if (strcmp(c->devs[i].ip, ip) == 0)
+				c->port = c->devs[i].port;
+	}
 	c->port = (long)obs_data_get_int(settings, "port");
 	c->use_shm = obs_data_get_bool(settings, "shm");
 	const char *sn = obs_data_get_string(settings, "shm_name");
@@ -530,11 +695,53 @@ static int lc_dropped(void *data)
 
 /* --------------------------------------------------------------- 属性页 */
 
+static bool lc_scan_clicked(obs_properties_t *props, obs_property_t *prop, void *data)
+{
+	UNUSED_PARAMETER(prop);
+	lc_ctx *c = data;
+	lc_discover(c);
+	obs_property_t *list = obs_properties_get(props, "target");
+	if (list) {
+		obs_property_list_clear(list);
+		obs_property_list_add_string(list, "（手动填 IP）", "");
+		for (int i = 0; i < c->ndev; i++)
+			obs_property_list_add_string(list,
+						     c->devs[i].name[0] ? c->devs[i].name
+									: c->devs[i].ip,
+						     c->devs[i].ip);
+	}
+	blog(LOG_INFO, "[lancast] 扫描完成，%d 台", c->ndev);
+	return true;
+}
+
+static bool lc_pair_clicked(obs_properties_t *props, obs_property_t *prop, void *data)
+{
+	UNUSED_PARAMETER(prop);
+	lc_ctx *c = data;
+	int r = lc_pair(c, 20000, NULL);
+	const char *txt = (r == 1)   ? "已授权（锁屏验证通过）"
+			  : (r == 0) ? "被拒绝"
+				     : "目标机上没装/没开守护，已跳过验证";
+	if (c->settings)
+		obs_data_set_string(c->settings, "pair_status", txt);
+	blog(LOG_INFO, "[lancast] 配对结果：%s", txt);
+	return true;
+}
+
 static obs_properties_t *lc_props(void *data)
 {
 	lc_ctx *c = data;
 	obs_properties_t *p = obs_properties_create();
 	obs_properties_add_text(p, "ip", "大屏 IP（安卓接收端地址）", OBS_TEXT_DEFAULT);
+	obs_properties_add_list(p, "target", "发现的接收端（选中即用）", OBS_COMBO_TYPE_LIST,
+				OBS_COMBO_FORMAT_STRING);
+#if LIBOBS_API_MAJOR_VER >= 30
+	obs_properties_add_button2(p, "scan", "扫描局域网接收端", lc_scan_clicked, data);
+	obs_properties_add_button2(p, "pair", "申请授权（弹平板锁屏验证）", lc_pair_clicked, data);
+	obs_properties_add_text(p, "pair_status", "授权状态", OBS_TEXT_INFO);
+#else
+	obs_properties_add_button(p, "scan", "扫描局域网接收端", lc_scan_clicked);
+#endif
 	obs_properties_add_int(p, "port", "端口（APP 默认 15999）", 1, 65535, 1);
 	obs_properties_add_bool(p, "audio", "同时传音频（AAC，与画面同一条连接）");
 	obs_properties_add_bool(p, "shm", "把最近一帧镜像到命名共享内存");
@@ -546,6 +753,8 @@ static obs_properties_t *lc_props(void *data)
 static void lc_defaults(obs_data_t *s)
 {
 	obs_data_set_default_string(s, "ip", "");
+	obs_data_set_default_string(s, "target", "");
+	obs_data_set_default_string(s, "pair_status", "未申请（需平板装 LanGuard 守护）");
 	obs_data_set_default_int(s, "port", 15999);
 	obs_data_set_default_bool(s, "shm", true);
 	obs_data_set_default_bool(s, "audio", true);

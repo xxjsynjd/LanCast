@@ -1,0 +1,170 @@
+package com.xxjsynjd.lancast;
+
+import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
+import android.content.SharedPreferences;
+import android.graphics.Color;
+import android.os.Build;
+import android.os.Bundle;
+import android.text.InputType;
+import android.view.Gravity;
+import android.view.View;
+import android.view.ViewGroup;
+import android.widget.EditText;
+import android.widget.LinearLayout;
+import android.widget.ScrollView;
+import android.widget.TextView;
+
+/** 列表式偏好设置（Termux:X11 的那种风格：一行一项，点开即改） */
+public class SettingsActivity extends Activity {
+
+    LinearLayout box;
+    SharedPreferences sp;
+
+    static final int BG = Color.rgb(18, 18, 18);
+    static final int TX = Color.rgb(238, 238, 238);
+    static final int SUB = Color.rgb(150, 150, 150);
+    static final int DIV = Color.rgb(48, 48, 48);
+
+    static final String[] MODES = {"拉伸铺满", "保持比例（黑边）", "原始像素 1:1"};
+    static final String[] ROTS = {"0°", "90°", "180°", "270°"};
+
+    @Override
+    protected void onCreate(Bundle b) {
+        super.onCreate(b);
+        sp = getSharedPreferences("lancast", MODE_PRIVATE);
+        ScrollView sv = new ScrollView(this);
+        sv.setBackgroundColor(BG);
+        box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(box);
+        setContentView(sv);
+        build();
+    }
+
+    void build() {
+        box.removeAllViews();
+        header("LanCast 接收端", "只接收，不发送 · 端口与画面参数");
+
+        addRow("设备名", sp.getString("name", Build.MODEL), new View.OnClickListener() {
+            public void onClick(View v) { input("设备名", "name", sp.getString("name", Build.MODEL), false); }
+        });
+        addRow("监听端口", String.valueOf(sp.getInt("port", 15999)), new View.OnClickListener() {
+            public void onClick(View v) { input("监听端口", "port", String.valueOf(sp.getInt("port", 15999)), true); }
+        });
+        addRow("画面模式", MODES[sp.getInt("mode", 0)], new View.OnClickListener() {
+            public void onClick(View v) { choose("画面模式", "mode", MODES, sp.getInt("mode", 0)); }
+        });
+        addRow("画面旋转", ROTS[sp.getInt("rot", 0)], new View.OnClickListener() {
+            public void onClick(View v) { choose("画面旋转", "rot", ROTS, sp.getInt("rot", 0)); }
+        });
+        addRow("音量", sp.getInt("vol", 100) + " / 100", new View.OnClickListener() {
+            public void onClick(View v) { input("音量 0-100", "vol", String.valueOf(sp.getInt("vol", 100)), true); }
+        });
+        addRow("音画延迟补偿", sp.getInt("adelay", 0) + " ms（正=压音频，负=补静音）", new View.OnClickListener() {
+            public void onClick(View v) { input("补偿毫秒（-1000~1000）", "adelay", String.valueOf(sp.getInt("adelay", 0)), true); }
+        });
+        addRow("显示状态条", sp.getBoolean("status", true) ? "开" : "关", new View.OnClickListener() {
+            public void onClick(View v) { toggle("status", sp.getBoolean("status", true)); }
+        });
+        addRow("断线自动重连", sp.getBoolean("reconn", true) ? "开" : "关", new View.OnClickListener() {
+            public void onClick(View v) { toggle("reconn", sp.getBoolean("reconn", true)); }
+        });
+        addRow("局域网可见（供插件扫描）", sp.getBoolean("visible", true) ? "开" : "关", new View.OnClickListener() {
+            public void onClick(View v) { toggle("visible", sp.getBoolean("visible", true)); }
+        });
+        addRow("恢复默认", "全部参数回到出厂值", new View.OnClickListener() {
+            public void onClick(View v) {
+                sp.edit().clear().apply();
+                build();
+            }
+        });
+    }
+
+    void header(String t, String s) {
+        LinearLayout h = new LinearLayout(this);
+        h.setOrientation(LinearLayout.VERTICAL);
+        h.setPadding(32, 40, 32, 24);
+        TextView tt = new TextView(this);
+        tt.setText(t);
+        tt.setTextColor(TX);
+        tt.setTextSize(24);
+        h.addView(tt);
+        TextView ss = new TextView(this);
+        ss.setText(s);
+        ss.setTextColor(SUB);
+        ss.setTextSize(13);
+        ss.setPadding(0, 8, 0, 0);
+        h.addView(ss);
+        box.addView(h);
+    }
+
+    void addRow(String title, String sub, View.OnClickListener l) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(40, 24, 40, 24);
+        row.setBackgroundColor(BG);
+        TextView t = new TextView(this);
+        t.setText(title);
+        t.setTextColor(TX);
+        t.setTextSize(17);
+        row.addView(t);
+        TextView s = new TextView(this);
+        s.setText(sub);
+        s.setTextColor(SUB);
+        s.setTextSize(13);
+        s.setPadding(0, 6, 0, 0);
+        row.addView(s);
+        row.setOnClickListener(l);
+        box.addView(row, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        View d = new View(this);
+        d.setBackgroundColor(DIV);
+        box.addView(d, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1));
+    }
+
+    void input(final String title, final String key, String cur, boolean numeric) {
+        final EditText et = new EditText(this);
+        et.setText(cur);
+        et.setTextColor(TX);
+        et.setBackgroundColor(Color.rgb(38, 38, 38));
+        et.setPadding(20, 14, 20, 14);
+        if (numeric) et.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED);
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setView(et)
+                .setPositiveButton("确定", new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int w) {
+                        String v = et.getText().toString().trim();
+                        if (key.equals("name")) sp.edit().putString(key, v).apply();
+                        else sp.edit().putInt(key, parseInt(v)).apply();
+                        build();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    int parseInt(String s) {
+        try { return Integer.parseInt(s.replace("ms", "").trim()); } catch (Exception e) { return 0; }
+    }
+
+    void choose(final String title, final String key, final String[] items, final int cur) {
+        new AlertDialog.Builder(this)
+                .setTitle(title)
+                .setSingleChoiceItems(items, cur, new DialogInterface.OnClickListener() {
+                    public void onClick(DialogInterface d, int which) {
+                        sp.edit().putInt(key, which).apply();
+                        d.dismiss();
+                        build();
+                    }
+                })
+                .show();
+    }
+
+    void toggle(String key, boolean cur) {
+        sp.edit().putBoolean(key, !cur).apply();
+        build();
+    }
+}

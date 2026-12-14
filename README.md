@@ -51,6 +51,14 @@ payload 为裸 H.264 Annex-B（OBS 的 x264 输出），音频为 AAC 裸帧，�
 
 音频走 `type=4` 先发 AudioSpecificConfig（`obs_encoder_get_extra_data`），接收端据此设 `csd-0` 走 raw AAC 模式；万一没收到 ASC，接收端会检测 `FF Fx` 头自动切 ADTS 模式。
 
+## 三块新东西（0.4.0）
+
+**插件端设备下拉**：属性页点「扫描局域网接收端」，插件向 UDP 15998 广播 `LANCAST?`，APP 应答 `LANCAST_OK|名字|IP|端口`，2 秒内收齐后填进「发现的接收端」下拉，选中即写回目标 IP。
+
+**APP 设置页**：列表式偏好（Termux:X11 风格），项目：设备名、监听端口、画面模式（拉伸/保持比例/原始像素）、旋转 0/90/180/270、音量、音画延迟补偿 ms、状态条、断线重连、局域网可见。
+
+**LanGuard 守护程序（无界面）**：前台服务监听 UDP 15997；插件属性页点「申请授权」→ 发 `GUARD?` → 守护回 `GUARD_NEED` 并拉起透明 Activity → `KeyguardManager.createConfirmDeviceCredentialIntent` 调系统锁屏凭据 → 通过后再弹「允许这台设备连接吗」→ 允许则回 `GUARD_OK|IP` 并记白名单。第三方 APP 无法直接读锁屏密码，这是唯一合法路径。
+
 ## 用法
 
 Windows：

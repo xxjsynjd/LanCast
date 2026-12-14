@@ -29,6 +29,11 @@ import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioTrack;
 import android.os.Build;
+import android.content.SharedPreferences;
+import android.content.Intent;
+import android.view.Gravity;
+import java.net.DatagramSocket;
+import java.net.DatagramPacket;
 
 /**
  * LanCast 安卓接收端：只收不发。
@@ -39,6 +44,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     static final String TAG = "LanCast";
     static final int PORT = 15999;
+    static final int DISC_PORT = 15998;
+    int port = PORT;
+    ServerSocket server;
+    SharedPreferences sp;
     static final int HDR = 32;
     static final int MAGIC = 0x5453434C; // "LCST"
 
@@ -83,8 +92,13 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         wake.setReferenceCounted(false);
         wake.acquire();
 
-        setOverlay("LanCast 接收端\n等待连接 · 端口 " + PORT + "\n本机 " + localIp());
+        sp = getSharedPreferences("lancast", MODE_PRIVATE);
+        port = sp.getInt("port", PORT);
+        addGear();
+        applySettings();
+        setOverlay("LanCast 接收端\n等待连接 · 端口 " + port + "\n本机 " + localIp());
         startAccept();
+        startDiscover();
     }
 
     String localIp() {
@@ -110,6 +124,104 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         ui.post(new Runnable() { public void run() { overlay.setText(s); } });
     }
 
+    // ---------------------------------------------------------- 设置/发现
+
+    void addGear() {
+        TextView g = new TextView(this);
+        g.setText("⚙");
+        g.setTextSize(22);
+        g.setTextColor(Color.WHITE);
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        lp.gravity = Gravity.TOP | Gravity.END;
+        lp.setMargins(0, 18, 18, 0);
+        g.setOnClickListener(new View.OnClickListener() {
+            public void onClick(View v) {
+                startActivity(new Intent(MainActivity.this, SettingsActivity.class));
+            }
+        });
+        root.addView(g, lp);
+    }
+
+    void applySettings() {
+        int p = sp.getInt("port", PORT);
+        boolean changed = p != port;
+        port = p;
+        surfaceView.setRotation(sp.getInt("rot", 0) * 90);
+        overlay.setVisibility(sp.getBoolean("status", true) ? View.VISIBLE : View.GONE);
+        int vol = sp.getInt("vol", 100);
+        if (audio != null && audio.track != null) audio.track.setVolume(vol / 100f);
+        if (changed && server != null) restartListen();
+    }
+
+    void restartListen() {
+        try { if (server != null) server.close(); } catch (Exception ignored) {}
+        server = null;
+        startAccept();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (sp != null) applySettings();
+    }
+
+    /** 画面模式：0=拉伸 1=保持比例 2=原始像素 */
+    void applyScale(final int w, final int h) {
+        final int mode = sp.getInt("mode", 0);
+        ui.post(new Runnable() {
+            public void run() {
+                if (!(surfaceView.getLayoutParams() instanceof FrameLayout.LayoutParams)) return;
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) surfaceView.getLayoutParams();
+                int cw = root.getWidth(), ch = root.getHeight();
+                if (mode == 0 || cw == 0 || ch == 0 || w == 0 || h == 0) {
+                    lp.width = ViewGroup.LayoutParams.MATCH_PARENT;
+                    lp.height = ViewGroup.LayoutParams.MATCH_PARENT;
+                    lp.gravity = Gravity.TOP | Gravity.START;
+                } else if (mode == 1) {
+                    float k = Math.min(cw / (float) w, ch / (float) h);
+                    lp.width = (int) (w * k);
+                    lp.height = (int) (h * k);
+                    lp.gravity = Gravity.CENTER;
+                } else {
+                    lp.width = w;
+                    lp.height = h;
+                    lp.gravity = Gravity.CENTER;
+                }
+                surfaceView.setLayoutParams(lp);
+            }
+        });
+    }
+
+    /** UDP 15998：应答插件广播 LANCAST?，让插件下拉里能看到这台 */
+    void startDiscover() {
+        new Thread(new Runnable() {
+            public void run() {
+                try {
+                    DatagramSocket ds = new DatagramSocket(DISC_PORT);
+                    ds.setSoTimeout(2000);
+                    byte[] b = new byte[128];
+                    while (running) {
+                        DatagramPacket p = new DatagramPacket(b, b.length);
+                        try { ds.receive(p); } catch (Exception e) { continue; }
+                        String q = new String(p.getData(), 0, p.getLength()).trim();
+                        if (!q.startsWith("LANCAST")) continue;
+                        if (!sp.getBoolean("visible", true)) continue;
+                        String name = sp.getString("name", Build.MODEL);
+                        String reply = "LANCAST_OK|" + name + "|" + localIp() + "|" + port;
+                        byte[] r = reply.getBytes();
+                        try {
+                            ds.send(new DatagramPacket(r, r.length, p.getAddress(), p.getPort()));
+                        } catch (Exception ignored) {}
+                    }
+                    ds.close();
+                } catch (Exception e) {
+                    Log.e(TAG, "discover: " + e);
+                }
+            }
+        }, "discover").start();
+    }
+
     // ---------------------------------------------------------- 监听
 
     void startAccept() {
@@ -117,9 +229,10 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
             public void run() {
                 ServerSocket ss = null;
                 try {
-                    ss = new ServerSocket(PORT);
+                    ss = new ServerSocket(port);
                     ss.setReuseAddress(true);
-                    Log.i(TAG, "listen " + PORT);
+                    server = ss;
+                    Log.i(TAG, "listen " + port);
                     while (running) {
                         Socket s = ss.accept();
                         s.setTcpNoDelay(true);
@@ -199,6 +312,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                         if (csd != null && decoder.csd == null) decoder.setCsd(csd);
                         decoder.push(buf, size, pts / 1000L, (flags & 1) != 0);
 
+                        applyScale(w, h);
                         statBytes += size; statFrames++;
                         long now = System.currentTimeMillis();
                         if (now - statT0 > 500) {
@@ -359,6 +473,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         Thread th;
         volatile boolean run = true;
         volatile long frames;
+        boolean delayDone;
 
         AudioPlayer() {
             th = new Thread(new Runnable() {
@@ -477,7 +592,25 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                             byte[] pcm = new byte[bi.size];
                             out.position(bi.offset);
                             out.get(pcm, 0, bi.size);
-                            if (track != null) track.write(pcm, 0, pcm.length);
+                            if (track != null) {
+                                if (!delayDone) {
+                                    delayDone = true;
+                                    int dms = (sp != null) ? sp.getInt("adelay", 0) : 0;
+                                    int bpm = sr * ch * 2 / 1000;
+                                    if (bpm > 0 && dms > 0) {
+                                        int sk = Math.min(pcm.length, dms * bpm);
+                                        track.write(pcm, sk, pcm.length - sk);
+                                    } else if (bpm > 0 && dms < 0) {
+                                        byte[] silence = new byte[(-dms) * bpm];
+                                        track.write(silence, 0, silence.length);
+                                        track.write(pcm, 0, pcm.length);
+                                    } else {
+                                        track.write(pcm, 0, pcm.length);
+                                    }
+                                } else {
+                                    track.write(pcm, 0, pcm.length);
+                                }
+                            }
                         }
                         codec.releaseOutputBuffer(oi, false);
                     } else if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
