@@ -101,3 +101,25 @@ cd LanCast && ./build.sh
 - aarch64（Termux OBS）版需在设备上用 Termux 的 clang 编（bionic ABI），交叉编 glibc 的 .so 加载不了。
 - 裸原始帧模式尚未在 APP 端上屏（需 NDK + GL），当前走 H.264。
 - 暂不支持多路同时显示：新连接顶掉旧连接。
+
+## Windows 守护（winguard.exe）
+
+对标安卓 LanGuard，跑在电脑上（OBS 发送侧），作用是把"本机要不要往外投送"这件事握在用户手里。
+
+- **系统服务**：注册名 `LanCastWinGuard`，显示名「OBS 共享 · LanCast 守护」，自动启动、失败三次重启（5s/10s），无托盘、无桌面入口。
+- **自动注册**：直接双击 exe（管理员）即注册并启动；也可 `--install` / `--uninstall` / `--status` / `--run`（前台调试）。
+- **协议**：UDP 15997，与安卓守护一致 —— `GUARD?` → 未授权回 `GUARD_NEED`，通过后回 `GUARD_OK|<ip>`，拒绝回 `GUARD_DENY`；`PING` 探活回 `GUARD_OK|winguard`。
+- **验证（可二选一）**：弹窗三选一，「是」走 Windows Hello（`UserConsentVerifier`：指纹/人脸/PIN），不可用或未通过自动回落账号密码；「否」走 CredUI 系统安全框 + `LogonUser` 校验；「取消」直接拒。
+- **会话隔离**：服务在 session 0 不能弹窗，验证 UI 用 `WTSQueryUserToken` + `CreateProcessAsUser` 在活动控制台会话里拉起。
+- **白名单**：`%ProgramData%\LanCast\whitelist.txt`，通过一次后同 IP 自动放行。
+- **日志**：`%ProgramData%\LanCast\winguard.log`（UTF-8，每行带时间戳与收发包原文），开始菜单有「查看守护日志」。
+
+构建：
+
+```sh
+x86_64-w64-mingw32-clang -O2 -o dist/winguard.exe winguard/winguard.c \
+  -lws2_32 -ladvapi32 -lwtsapi32 -luserenv -lcredui -lole32 -luser32 -lshell32
+NSISDIR=... makensis -INPUTCHARSET UTF8 -DOUTFILE=dist/lancast-guard-win64-setup.exe winguard/winguard.nsi
+```
+
+已知限制：Hello 通过 PowerShell 调 WinRT（首次约 1-2s 起进程）；CredUI 的 PAN 提示依赖系统策略；服务拉 UI 需要活动控制台会话（远程桌面断开到无人登录时不弹窗，只回 `GUARD_NEED` 后超时）。
