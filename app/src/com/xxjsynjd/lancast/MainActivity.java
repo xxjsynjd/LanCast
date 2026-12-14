@@ -99,6 +99,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         setOverlay("LanCast 接收端\n等待连接 · 端口 " + port + "\n本机 " + localIp());
         startAccept();
         startDiscover();
+        try {
+            Intent gi = new Intent();
+            gi.setClassName("com.xxjsynjd.languard", "com.xxjsynjd.languard.LanGuardService");
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(gi); else startService(gi);
+        } catch (Exception ignored) {}
     }
 
     String localIp() {

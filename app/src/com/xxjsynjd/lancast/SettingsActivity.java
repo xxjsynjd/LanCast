@@ -86,6 +86,18 @@ public class SettingsActivity extends Activity {
         addRow("沉浸式全屏（隐藏状态栏/导航栏）", sp.getBoolean("immersive", false) ? "开" : "关", new View.OnClickListener() {
             public void onClick(View v) { toggle("immersive", sp.getBoolean("immersive", false)); }
         });
+        addRow("启动守护程序（LanGuard 已无桌面图标）", "点一下把它拉到前台运行", new View.OnClickListener() {
+            public void onClick(View v) {
+                try {
+                    android.content.Intent i = new android.content.Intent();
+                    i.setClassName("com.xxjsynjd.languard", "com.xxjsynjd.languard.LanGuardService");
+                    if (android.os.Build.VERSION.SDK_INT >= 26) startForegroundService(i); else startService(i);
+                    android.widget.Toast.makeText(SettingsActivity.this, "守护已拉起", android.widget.Toast.LENGTH_SHORT).show();
+                } catch (Exception e) {
+                    android.widget.Toast.makeText(SettingsActivity.this, "守护没装或拉不起来：" + e.getClass().getSimpleName(), android.widget.Toast.LENGTH_LONG).show();
+                }
+            }
+        });
         addRow("检查更新", "当前版本 " + verName() + "（从 GitHub Releases 查）", new View.OnClickListener() {
             public void onClick(View v) { checkUpdate(); }
         });
