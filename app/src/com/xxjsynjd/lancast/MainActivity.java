@@ -40,7 +40,7 @@ import java.net.DatagramPacket;
  * 监听 TCP 15999，按 32 字节头 + 裸 H.264 Annex-B 收帧，MediaCodec 硬解直上 Surface。
  * 头格式与 lan-cast.c 的 lc_hdr 一致（小端）。
  */
-public class MainActivity extends Activity implements SurfaceHolder.Callback {
+public class MainActivity extends Activity implements GlView.Listener, Osd.Host {
 
     static final String TAG = "LanCast";
     static final int PORT = 15999;
@@ -51,8 +51,11 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     static final int HDR = 32;
     static final int MAGIC = 0x5453434C; // "LCST"
 
-    SurfaceView surfaceView;
+    GlView surfaceView;
     TextView overlay;
+    Osd osd;
+    RemoteCtl remote;
+    TextView inputMask;
     FrameLayout root;
     Surface surface;
     volatile boolean running = true;
@@ -74,7 +77,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         if (getActionBar() != null) getActionBar().hide();
 
         root = new FrameLayout(this);
-        surfaceView = new SurfaceView(this);
+        surfaceView = new GlView(this);
         root.addView(surfaceView, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         overlay = new TextView(this);
@@ -86,7 +89,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         setContentView(root);
 
-        surfaceView.getHolder().addCallback(this);
+        surfaceView.setListener(this);
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
         wake = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK | PowerManager.ON_AFTER_RELEASE, "LanCast:screen");
         wake.setReferenceCounted(false);
@@ -94,11 +97,29 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
         sp = getSharedPreferences("lancast", MODE_PRIVATE);
         port = sp.getInt("port", PORT);
+        osd = new Osd(this, this);
+        root.addView(osd, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
+        inputMask = new TextView(this);
+        inputMask.setText("输入源：手动\n已停止显示网络画面");
+        inputMask.setTextColor(Color.WHITE);
+        inputMask.setTextSize(20);
+        inputMask.setGravity(Gravity.CENTER);
+        inputMask.setBackgroundColor(0xFF101010);
+        inputMask.setVisibility(View.GONE);
+        root.addView(inputMask, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+
         addGear();
         applySettings();
         setOverlay("LanCast 接收端\n等待连接 · 端口 " + port + "\n本机 " + localIp());
         startAccept();
         startDiscover();
+        remote = new RemoteCtl(this);
+        remote.start();
+        glApply();
+        setAutoInput(sp.getBoolean("autoInput", true));
         try {
             Intent gi = new Intent();
             gi.setClassName("com.xxjsynjd.languard", "com.xxjsynjd.languard.LanGuardService");
@@ -417,6 +438,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
     class Decoder {
         MediaCodec codec;
         Surface surface;
+        Surface used;
         int w, h;
         byte[] csd;
         long ptsUs;
@@ -433,7 +455,9 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         }
 
         synchronized void configureIfReady() {
-            if (codec != null || csd == null || surface == null) return;
+            if (csd == null || surface == null) return;
+            if (codec != null && used == surface) return;
+            if (codec != null) { try { codec.stop(); codec.release(); } catch (Exception ignored) {} codec = null; }
             try {
                 MediaFormat fmt = MediaFormat.createVideoFormat("video/avc", w, h);
                 fmt.setByteBuffer("csd-0", ByteBuffer.wrap(csd));
@@ -441,6 +465,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
                 codec = MediaCodec.createDecoderByType("video/avc");
                 codec.configure(fmt, surface, null, 0);
                 codec.start();
+                used = surface;
                 name = codec.getName();
                 Log.i(TAG, "decoder " + name + " " + w + "x" + h);
             } catch (Exception e) {
@@ -453,6 +478,7 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
         String codecName() { return name; }
 
         synchronized void push(byte[] data, int len, long pts, boolean key) {
+            if (codec != null && used != surface) configureIfReady();
             if (codec == null) {
                 if (csd == null && key) {
                     byte[] c = findCsd(data, len);
@@ -678,24 +704,124 @@ public class MainActivity extends Activity implements SurfaceHolder.Callback {
 
     // ---------------------------------------------------------- Surface
 
+    /** GL 层建好自己的 SurfaceTexture 后，把解码输出 Surface 交过来 */
     @Override
-    public void surfaceCreated(SurfaceHolder h) {
-        surface = h.getSurface();
+    public void onVideoSurface(Surface s) {
+        surface = s;
+        Log.i(TAG, "decoder surface <- GL");
+        ui.post(new Runnable() {
+            public void run() {
+                if (decoder != null) {
+                    byte[] c = decoder.csd;
+                    int w = decoder.w, h = decoder.h;
+                    decoder.release();
+                    decoder = new Decoder(surface, w, h);
+                    if (c != null) decoder.setCsd(c);
+                }
+                setOverlay("LanCast 接收端\nGL 就绪 · 端口 " + port + "\n本机 " + localIp());
+            }
+        });
+    }
+
+    // ---------------------------------------------------------- OSD / 遥控
+
+    void glApply() {
+        if (surfaceView == null) return;
+        surfaceView.setBrightness(brightness() / 100f);
+        surfaceView.setContrast(contrast() / 100f);
+    }
+
+    public int brightness() { return sp.getInt("bright", 100); }
+    public int contrast() { return sp.getInt("contrast", 100); }
+    public int volume() { return sp.getInt("vol", 100); }
+    public boolean autoInput() { return sp.getBoolean("autoInput", true); }
+
+    public void setBrightness(int v) {
+        sp.edit().putInt("bright", v).apply();
+        glApply();
+        if (osd != null) osd.invalidate();
+    }
+
+    public void setContrast(int v) {
+        sp.edit().putInt("contrast", v).apply();
+        glApply();
+        if (osd != null) osd.invalidate();
+    }
+
+    public void setVolume(int v) {
+        sp.edit().putInt("vol", v).apply();
+        if (audio != null && audio.track != null) audio.track.setVolume(v / 100f);
+        if (osd != null) osd.invalidate();
+    }
+
+    public void setAutoInput(boolean a) {
+        sp.edit().putBoolean("autoInput", a).apply();
+        if (inputMask != null) inputMask.setVisibility(a ? View.GONE : View.VISIBLE);
+        if (osd != null) osd.invalidate();
+    }
+
+    public String infoText() {
+        String res = (decoder != null) ? (decoder.w + "×" + decoder.h) : "无信号";
+        return "本机 " + localIp() + ":" + port + "\n接收端口 " + port + " · 遥控 15996\n画面 " + res
+                + "\n版本 1.1.0";
+    }
+
+    String remoteInfo() {
+        String name = sp.getString("name", Build.MODEL);
+        return "REMOTE_OK|" + name + "|" + localIp() + "|" + port + "|1.1.0";
+    }
+
+    /** 遥控指令入口；返回 true 表示认这条指令 */
+    public boolean onRemote(String cmd) {
+        if (cmd == null) return false;
+        try {
+            if (cmd.equals("BR+")) { setBrightness(Osd.clamp(brightness() + 10, 0, 200)); return true; }
+            if (cmd.equals("BR-")) { setBrightness(Osd.clamp(brightness() - 10, 0, 200)); return true; }
+            if (cmd.startsWith("BR=")) { setBrightness(Osd.clamp(Integer.parseInt(cmd.substring(3)), 0, 200)); return true; }
+            if (cmd.equals("CT+")) { setContrast(Osd.clamp(contrast() + 10, 0, 200)); return true; }
+            if (cmd.equals("CT-")) { setContrast(Osd.clamp(contrast() - 10, 0, 200)); return true; }
+            if (cmd.startsWith("CT=")) { setContrast(Osd.clamp(Integer.parseInt(cmd.substring(3)), 0, 200)); return true; }
+            if (cmd.equals("VOL+")) { setVolume(Osd.clamp(volume() + 10, 0, 100)); return true; }
+            if (cmd.equals("VOL-")) { setVolume(Osd.clamp(volume() - 10, 0, 100)); return true; }
+            if (cmd.startsWith("VOL=")) { setVolume(Osd.clamp(Integer.parseInt(cmd.substring(4)), 0, 100)); return true; }
+            if (cmd.equals("INPUT:AUTO")) { setAutoInput(true); return true; }
+            if (cmd.equals("INPUT:MANUAL")) { setAutoInput(false); return true; }
+            if (cmd.equals("MENU") || cmd.equals("UP") || cmd.equals("DOWN")
+                    || cmd.equals("LEFT") || cmd.equals("RIGHT") || cmd.equals("OK")
+                    || cmd.equals("BACK")) {
+                final String c = cmd;
+                ui.post(new Runnable() { public void run() { if (osd != null) osd.action(c); } });
+                return true;
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "onRemote: " + e);
+        }
+        return false;
     }
 
     @Override
-    public void surfaceChanged(SurfaceHolder h, int f, int w, int hh) {
-        surface = h.getSurface();
-    }
-
-    @Override
-    public void surfaceDestroyed(SurfaceHolder h) {
-        surface = null;
+    public boolean onKeyDown(int keyCode, android.view.KeyEvent e) {
+        String a = null;
+        if (keyCode == android.view.KeyEvent.KEYCODE_DPAD_UP) a = "UP";
+        else if (keyCode == android.view.KeyEvent.KEYCODE_DPAD_DOWN) a = "DOWN";
+        else if (keyCode == android.view.KeyEvent.KEYCODE_DPAD_LEFT) a = "LEFT";
+        else if (keyCode == android.view.KeyEvent.KEYCODE_DPAD_RIGHT) a = "RIGHT";
+        else if (keyCode == android.view.KeyEvent.KEYCODE_DPAD_CENTER
+                || keyCode == android.view.KeyEvent.KEYCODE_ENTER) a = "OK";
+        else if (keyCode == android.view.KeyEvent.KEYCODE_MENU) a = "MENU";
+        else if (keyCode == android.view.KeyEvent.KEYCODE_BACK) a = "BACK";
+        if (a != null && osd != null) {
+            if ("BACK".equals(a) && !osd.isOpen()) return super.onKeyDown(keyCode, e);
+            osd.action(a);
+            return true;
+        }
+        return super.onKeyDown(keyCode, e);
     }
 
     @Override
     protected void onDestroy() {
         running = false;
+        try { if (remote != null) remote.stop(); } catch (Exception ignored) {}
         try { if (client != null) client.close(); } catch (Exception ignored) {}
         try { if (decoder != null) decoder.release(); } catch (Exception ignored) {}
         try { if (audio != null) audio.release(); } catch (Exception ignored) {}

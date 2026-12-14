@@ -145,3 +145,15 @@ journalctl -u lancast-guard -f      # 看日志
 依赖：systemd、polkit（`pkcheck`）、图形会话里有 polkit 认证代理（GNOME/KDE/XFCE 自带）。
 
 已知限制：无人登录图形会话时不能弹认证（回 `GUARD_NEED` 后拒绝）；没有 polkit agent 的会话认证会失败；指纹是否可用取决于 `pam_fprintd` 是否启用。
+
+## 手机遥控器（LanCast 遥控器，remote/）
+
+遥控大屏那一端（接收端）的画面参数和 OSD，不碰系统设置、不需要 root。
+
+- **先选设备**：进 APP 自动广播 `REMOTE?` 到 UDP 15996（含 255.255.255.255 与本地 /24 广播），接收端回 `REMOTE_OK|<名字>|<IP>|<视频端口>|<版本>`，列成设备列表，点选进入遥控面板。
+- **遥控面板**：圆盘 D-pad（四方向扇区 + 中心「确定」）、菜单键、输入源切换（自动/手动）、返回键，三条滑条：亮度 0–200%、对比度 0–200%、音量 0–100%。
+- **接收端配合（1.1.0）**：新增 `RemoteCtl`（UDP 15996）与 `Osd`（自绘菜单），渲染从 SurfaceView 直出改成 `GlView`：MediaCodec 输出到 SurfaceTexture，OES 纹理过 shader 做亮度/对比度/饱和度，所以滑条真能改画面。
+- **协议**：`MENU / UP / DOWN / LEFT / RIGHT / OK / BACK`、`BR± / BR=n`、`CT± / CT=n`、`VOL± / VOL=n`、`INPUT:AUTO|MANUAL`，每条回 `ACK|<cmd>`。
+- **OSD 交互**：菜单键开/关，上下选行，左右调值，确定确认；大屏接物理键鼠/遥控时 `onKeyDown` 同样走这套。
+
+已知限制：亮度/对比度是 shader 里的画面增益，不是背光/对比度硬件；输入源「手动」目前是遮罩停止显示网络画面，没有切到本机其他物理输入；接收端 GL 首次建面时可能闪一帧黑。
