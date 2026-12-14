@@ -30,9 +30,9 @@ public class LanGuardTile extends TileService {
         SharedPreferences sp = getSharedPreferences("languard", MODE_PRIVATE);
         int n = sp.getInt("count", 0);
         String ip = sp.getString("lastIp", "");
-        t.setLabel("LanCast");
+        t.setLabel("OBS 共享");
         if (Build.VERSION.SDK_INT >= 29) {
-            t.setSubtitle(n > 0 ? (n + " 台已连接" + (ip.isEmpty() ? "" : " · " + ip)) : "无设备");
+            t.setSubtitle(n > 0 ? (n + " 台已连接" + (ip.isEmpty() ? "" : " · " + ip)) : "等待连接");
         }
         t.setState(n > 0 ? Tile.STATE_ACTIVE : Tile.STATE_INACTIVE);
         t.setIcon(Icon.createWithResource(this, R.mipmap.ic_launcher));

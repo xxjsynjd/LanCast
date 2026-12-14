@@ -32,10 +32,10 @@ public class LanGuardService extends Service {
     DatagramSocket ds;
 
     static Notification build(android.content.Context c, int n, String ips) {
-        String title = (n <= 0) ? "LanCast 守护 · 等待连接"
-                                : ("LanCast 守护 · " + n + " 个设备已连接");
+        String title = (n <= 0) ? "OBS 共享已启用 · 等待投屏设备"
+                                : ("OBS 共享已启用 · " + n + " 台设备正在投屏");
         String text = (n <= 0) ? "收到连接请求时会弹锁屏验证"
-                               : ((ips == null || ips.isEmpty()) ? "正在投屏" : ips + " 正在投屏");
+                               : ((ips == null || ips.isEmpty()) ? "已连接" : "已连接： " + ips);
         android.content.Intent open = c.getPackageManager()
                 .getLaunchIntentForPackage("com.xxjsynjd.lancast");
         android.app.PendingIntent pi = null;
