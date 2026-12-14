@@ -152,6 +152,13 @@ static void *lc_shm_open(const char *name, size_t bytes)
 	void *p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, bytes);
 	if (!p) CloseHandle(h);
 	return p;
+#elif defined(__ANDROID__)
+	/* bionic 把 shm_open 的声明压在 API>=23 且又被 SDK 等级屏蔽，Termux 的 clang 看不到。
+	   这里退化为匿名映射：帧依旧只在内存，只是跨进程镜像失效，不影响 TCP 直推。 */
+	(void)name;
+	void *pa = mmap(NULL, bytes, PROT_READ | PROT_WRITE,
+			MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	return (pa == MAP_FAILED) ? NULL : pa;
 #else
 	int fd = shm_open(name[0] == '/' ? name : "/lancast", O_CREAT | O_RDWR, 0666);
 	if (fd < 0) return NULL;
