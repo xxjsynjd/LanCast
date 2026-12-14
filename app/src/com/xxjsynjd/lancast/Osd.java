@@ -72,11 +72,14 @@ public class Osd extends View {
 
     static int clamp(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
 
-    void showHint(String s) {
+    void showHint(String s) { flash(s); }
+
+    /** 底部提示条：遥控器调亮度/对比度/音量时闪一下，2.2 秒后消失 */
+    public void flash(String s) {
         hint = s;
         hintAt = System.currentTimeMillis();
         invalidate();
-        postInvalidateDelayed(1800);
+        postInvalidateDelayed(2300);
     }
 
     @Override
@@ -84,12 +87,10 @@ public class Osd extends View {
         super.onDraw(c);
         if (host == null) return;
 
-        if (!open) {
-            if (hint != null && System.currentTimeMillis() - hintAt < 1800) {
-                drawHint(c, hint);
-            }
-            return;
+        if (hint != null && System.currentTimeMillis() - hintAt < 2200) {
+            drawHint(c, hint);
         }
+        if (!open) return;
 
         int w = getWidth(), h = getHeight();
         float pw = Math.min(w * 0.58f, dp(380));
@@ -164,14 +165,17 @@ public class Osd extends View {
     }
 
     void drawHint(Canvas c, String s) {
-        p.setTextSize(dp(15));
+        p.setTextSize(dp(19));
         p.setColor(0xFFFFFFFF);
         float tw = p.measureText(s);
-        float w = tw + dp(28), h = dp(38);
-        float left = (getWidth() - w) / 2f, top = getHeight() - dp(90);
-        p.setColor(0xCC000000);
-        c.drawRoundRect(new RectF(left, top, left + w, top + h), dp(8), dp(8), p);
+        float w = tw + dp(56), h = dp(52);
+        float left = (getWidth() - w) / 2f, top = getHeight() - dp(110);
+        p.setColor(0xE6000000);
+        c.drawRoundRect(new RectF(left, top, left + w, top + h), dp(12), dp(12), p);
+        p.setColor(0xFF43A047);
+        c.drawRoundRect(new RectF(left + dp(14), top + dp(38), left + dp(14) + (w - dp(28)) * 0.0f,
+                top + dp(42)), dp(2), dp(2), p);
         p.setColor(0xFFFFFFFF);
-        c.drawText(s, left + dp(14), top + dp(25), p);
+        c.drawText(s, left + dp(28), top + dp(34), p);
     }
 }

@@ -51,6 +51,6 @@ if [ ! -f "$KS" ]; then
     -dname "CN=CamStream, OU=Termux, O=xxjsynjd, L=Shanghai, C=CN" >/dev/null 2>&1
 fi
 "$BT/apksigner" sign --ks "$KS" --ks-pass pass:camstream --key-pass pass:camstream \
-  --ks-key-alias camstream --out "$OUT/LanCast-Remote-1.0.0.apk" "$WORK/aligned.apk"
-"$BT/apksigner" verify --print-certs "$OUT/LanCast-Remote-1.0.0.apk" | head -3
-ls -lh "$OUT/LanCast-Remote-1.0.0.apk" | awk '{print "产出：" $9 "  " $5}'
+  --ks-key-alias camstream --out "$OUT/LanCast-Remote-1.0.1.apk" "$WORK/aligned.apk"
+"$BT/apksigner" verify --print-certs "$OUT/LanCast-Remote-1.0.1.apk" | head -3
+ls -lh "$OUT/LanCast-Remote-1.0.1.apk" | awk '{print "产出：" $9 "  " $5}'

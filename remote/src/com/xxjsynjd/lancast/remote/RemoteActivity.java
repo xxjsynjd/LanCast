@@ -25,7 +25,6 @@ public class RemoteActivity extends Activity implements Dpad.OnKey {
     TextView status;
     TextView srcBtn;
     boolean auto = true;
-    boolean inited = false;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -100,16 +99,10 @@ public class RemoteActivity extends Activity implements Dpad.OnKey {
         row.addView(bback, blp);
         root.addView(row, new LinearLayout.LayoutParams(-1, -2));
 
-        // 三条滑条
-        root.addView(slider("亮度", 200, 100, new OnVal() {
-            public void on(int v) { send("BR=" + v); }
-        }));
-        root.addView(slider("对比度", 200, 100, new OnVal() {
-            public void on(int v) { send("CT=" + v); }
-        }));
-        root.addView(slider("音量", 100, 100, new OnVal() {
-            public void on(int v) { send("VOL=" + v); }
-        }));
+        // 三条加减键：全部 ±10 步进，真实值由大屏底部提示条显示
+        root.addView(stepper("亮度", "BR"));
+        root.addView(stepper("对比度", "CT"));
+        root.addView(stepper("音量", "VOL"));
 
         status = new TextView(this);
         status.setText("已连接遥控通道，方向键直接打向大屏 OSD");
@@ -119,12 +112,42 @@ public class RemoteActivity extends Activity implements Dpad.OnKey {
         root.addView(status, new LinearLayout.LayoutParams(-1, -2));
 
         setContentView(root);
-        inited = true;
     }
 
-    interface OnVal { void on(int v); }
-
     int dp(int v) { return (int) (v * getResources().getDisplayMetrics().density); }
+
+    LinearLayout stepper(String label, final String base) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.HORIZONTAL);
+        box.setGravity(Gravity.CENTER_VERTICAL);
+        box.setPadding(0, dp(5), 0, dp(5));
+
+        Button minus = stepBtn("−", new View.OnClickListener() {
+            public void onClick(View v) { send(base + "-"); }
+        });
+        TextView l = new TextView(this);
+        l.setText(label);
+        l.setTextColor(0xFFCFCFD6);
+        l.setTextSize(15);
+        l.setGravity(Gravity.CENTER);
+        Button plus = stepBtn("+", new View.OnClickListener() {
+            public void onClick(View v) { send(base + "+"); }
+        });
+
+        box.addView(minus, new LinearLayout.LayoutParams(dp(76), dp(52)));
+        box.addView(l, new LinearLayout.LayoutParams(0, -2, 1f));
+        box.addView(plus, new LinearLayout.LayoutParams(dp(76), dp(52)));
+        return box;
+    }
+
+    Button stepBtn(String s, View.OnClickListener l) {
+        Button b = new Button(this);
+        b.setText(s);
+        b.setAllCaps(false);
+        b.setTextSize(22);
+        b.setOnClickListener(l);
+        return b;
+    }
 
     Button btn(String s, View.OnClickListener l) {
         Button b = new Button(this);
@@ -133,41 +156,6 @@ public class RemoteActivity extends Activity implements Dpad.OnKey {
         b.setTextSize(13);
         b.setOnClickListener(l);
         return b;
-    }
-
-    LinearLayout slider(String label, int max, int def, final OnVal cb) {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.HORIZONTAL);
-        box.setGravity(Gravity.CENTER_VERTICAL);
-        box.setPadding(0, dp(4), 0, dp(4));
-
-        final TextView l = new TextView(this);
-        l.setText(label);
-        l.setTextColor(0xFFCFCFD6);
-        l.setTextSize(13);
-        box.addView(l, new LinearLayout.LayoutParams(dp(56), -2));
-
-        final SeekBar sb = new SeekBar(this);
-        sb.setMax(max);
-        sb.setProgress(def);
-        final TextView val = new TextView(this);
-        val.setText(String.valueOf(def));
-        val.setTextColor(0xFFCFCFD6);
-        val.setTextSize(12);
-        val.setGravity(Gravity.END);
-        val.setPadding(dp(8), 0, 0, 0);
-
-        sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar s, int v, boolean fromUser) {
-                val.setText(String.valueOf(v));
-                if (inited && fromUser) cb.on(v);
-            }
-            public void onStartTrackingTouch(SeekBar s) {}
-            public void onStopTrackingTouch(SeekBar s) {}
-        });
-        box.addView(sb, new LinearLayout.LayoutParams(0, -2, 1f));
-        box.addView(val, new LinearLayout.LayoutParams(dp(44), -2));
-        return box;
     }
 
     void send(String cmd) {

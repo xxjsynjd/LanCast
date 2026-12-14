@@ -739,25 +739,37 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
     public void setBrightness(int v) {
         sp.edit().putInt("bright", v).apply();
         glApply();
-        if (osd != null) osd.invalidate();
+        if (osd != null) {
+            osd.invalidate();
+            if (!osd.isOpen()) osd.flash("亮度  " + v + "%");
+        }
     }
 
     public void setContrast(int v) {
         sp.edit().putInt("contrast", v).apply();
         glApply();
-        if (osd != null) osd.invalidate();
+        if (osd != null) {
+            osd.invalidate();
+            if (!osd.isOpen()) osd.flash("对比度  " + v + "%");
+        }
     }
 
     public void setVolume(int v) {
         sp.edit().putInt("vol", v).apply();
         if (audio != null && audio.track != null) audio.track.setVolume(v / 100f);
-        if (osd != null) osd.invalidate();
+        if (osd != null) {
+            osd.invalidate();
+            if (!osd.isOpen()) osd.flash("音量  " + v + "%");
+        }
     }
 
     public void setAutoInput(boolean a) {
         sp.edit().putBoolean("autoInput", a).apply();
         if (inputMask != null) inputMask.setVisibility(a ? View.GONE : View.VISIBLE);
-        if (osd != null) osd.invalidate();
+        if (osd != null) {
+            osd.invalidate();
+            if (!osd.isOpen()) osd.flash("输入源  " + (a ? "自动" : "手动"));
+        }
     }
 
     public String infoText() {
