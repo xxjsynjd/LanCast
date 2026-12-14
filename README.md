@@ -1,0 +1,92 @@
+# LanCast —— OBS 局域网直推（输出插件）
+
+把 OBS 的画面**不经过任何监听端口**，直接从输出内存走局域网推给安卓大屏。
+Windows / Linux / Termux 上的 OBS 都只做**发送端**，安卓 APP 只做**接收端**。
+
+## 结构
+
+```
+LanCast/
+├── plugin/lan-cast.c      # 唯一的插件源文件（跨平台）
+├── app/                   # 安卓接收端（纯命令行 aapt2 构建，无 gradle）
+├── installer/lancast.nsi  # Windows 安装包
+├── dist/                  # 产物
+└── build.sh               # 安卓打包
+```
+
+## 数据流
+
+```
+OBS 编码器(H.264) ──► lan-cast 输出插件 ──► 8槽环形缓冲 + 命名共享内存镜像(LanCastFrame, 1MB)
+                                              │
+                                              └──► worker 线程 ──► TCP 15999（单连接、纯客户端、不监听）
+                                                                    │
+                                                         安卓 APP(SurfaceView + MediaCodec 硬解)
+```
+
+- Windows 侧**零监听**：插件只 `connect()`，从不 `bind/listen`。
+- 帧在发出前只是一次 `memcpy` 进环形缓冲，同时镜像到命名共享内存，别的进程可以直接读最新帧。
+- 链路束窄时插件按队列深度自动降级：原始帧模式 → H.264 模式（当前实现以 H.264 为主，裸帧模式留接口）。
+
+## 协议（小端，32 字节头 + payload）
+
+| 偏移 | 字段 | 说明 |
+|---|---|---|
+| 0 | magic | `0x5453434C`（"LCST"）|
+| 4 | ver | 1 |
+| 5 | type | 1=H.264 帧，2=SPS/PPS 预投 |
+| 6 | flags | bit0=关键帧 |
+| 7 | rsv | |
+| 8 | frame_id | 递增 |
+| 12 | frame_size | payload 字节数 |
+| 16 | width | u16 |
+| 18 | height | u16 |
+| 20 | fps | |
+| 21 | rsv2 | |
+| 24 | pts | i64（ns）|
+| 30 | rsv3 | u16 |
+
+payload 为裸 H.264 Annex-B（OBS 的 x264 输出），无容器、无封装。
+
+## 用法
+
+Windows：
+
+1. 运行 `lancast-OBS-plugin-0.1.0-win64-setup.exe`，装到 OBS 的 `obs-plugins/64bit`。
+2. 重启 OBS → 设置 → 输出 → 录像格式里选 **LanCast（H.264）**；
+   或在「输出」→ 高级 → 录像路径填 `lancast://<大屏IP>:15999`。
+3. 点「开始录制」，插件开始推流。
+
+安卓大屏：
+
+1. 装 `LanCast-Receiver-1.0.0.apk`，横屏全屏，自动监听 15999。
+2. 屏幕左上角会实时显示来源 IP、分辨率、fps、Mbps、输入队列，断线自动等重连。
+
+Linux / Termux：
+
+```bash
+cp lancast-linux-x64.so ~/.config/obs-studio/plugins/lancast/bin/64bit/
+```
+
+## 构建
+
+```bash
+# Linux
+gcc -shared -fPIC -O2 -o lancast.so plugin/lan-cast.c \
+  -I$OBS/libobs -I$OBS/config -lpthread
+
+# Windows（llvm-mingw）
+x86_64-w64-mingw32-clang -c -O2 plugin/lan-cast.c -o lc.o -I$OBS/libobs -I$OBS/config
+# 导入库：llvm-nm -u lc.o ∩ nm -D libobs.so → def → llvm-dlltool
+x86_64-w64-mingw32-clang -shared -o lancast.dll lc.o libobs.a -static -lpthread -lws2_32 \
+  -Wl,--exclude-all-symbols module.def
+
+# 安卓
+cd LanCast && ./build.sh
+```
+
+## 已知限制
+
+- aarch64（Termux OBS）版需在设备上用 Termux 的 clang 编（bionic ABI），交叉编 glibc 的 .so 加载不了。
+- 裸原始帧模式尚未在 APP 端上屏（需 NDK + GL），当前走 H.264。
+- 暂不支持多路同时显示：新连接顶掉旧连接。

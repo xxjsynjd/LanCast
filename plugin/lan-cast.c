@@ -1,0 +1,555 @@
+/* LanCast —— OBS 局域网直推（输出插件）
+ *
+ * 角色：本插件只做发送端（Windows OBS / Termux-Linux OBS 通用）。
+ * 接收端是安卓大屏 APP（只收）。
+ *
+ * 数据路径（严格满足"只经过输出内存"）：
+ *   OBS 编码器 -> encoded_packet 回调（内存里的 H.264 帧）
+ *     -> 1) 写入命名共享内存槽（供同机任意进程读取，零落盘）
+ *     -> 2) 写入线程内环形缓冲（8 槽 x 1MB，满则丢最旧）
+ *     -> 3) 发送线程从环形缓冲取帧，TCP 直连大屏 APP
+ *   全程不落盘、不二次编码、不监听端口。
+ *
+ * 协议：每帧 = 32 字节头 + 裸 H.264 Annex-B 数据（一次 write）。
+ */
+
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <obs-module.h>
+#include <obs-output.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+
+#ifdef _WIN32
+#include <windows.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET lc_sock;
+#define lc_close closesocket
+#define LC_INVALID INVALID_SOCKET
+#else
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/types.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <netdb.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <errno.h>
+#include <pthread.h>
+#include <sys/mman.h>
+typedef int lc_sock;
+#define lc_close close
+#define LC_INVALID (-1)
+#endif
+
+#define LC_SLOTS 8
+#define LC_SLOT_BYTES (1024 * 1024)
+#define LC_SHM_BYTES (1024 * 1024)
+
+#pragma pack(push, 1)
+typedef struct {
+	uint32_t magic;      /* 'LCST' */
+	uint8_t ver;         /* 1 */
+	uint8_t type;        /* 1 = h264 */
+	uint8_t flags;       /* bit0 keyframe */
+	uint8_t rsv;
+	uint32_t frame_id;
+	uint32_t frame_size;
+	uint16_t width;
+	uint16_t height;
+	uint8_t fps;
+	uint8_t rsv2;
+	uint64_t pts;
+	uint16_t rsv3;
+} lc_hdr; /* 32 字节 */
+#pragma pack(pop)
+
+typedef struct {
+	uint64_t seq;
+	uint32_t type;
+	uint32_t size;
+	uint8_t flags;
+	uint8_t pad[3];
+	uint16_t w, h;
+	uint32_t fps;
+	uint64_t pts;
+	uint8_t data[LC_SLOT_BYTES];
+} lc_slot;
+
+typedef struct {
+	char ip[64];
+	long port;
+	char shm_name[64];
+	bool use_shm;
+	bool verbose;
+
+	obs_output_t *output;
+	lc_sock sock;
+	bool connected;
+	bool active;
+
+	lc_slot *ring;
+	uint64_t rd_seq;
+	uint32_t wr_idx;
+	uint64_t wr_seq;
+
+	void *ring_lock;
+	void *ring_cond;
+
+	void *shm;            /* 命名共享内存基址 */
+	uint64_t shm_seq;     /* 外部可见的序号，写到共享槽尾部 */
+
+	volatile bool thread_run;
+	void *thread;         /* pthread_t / HANDLE */
+
+	uint64_t total_bytes;
+	uint32_t frames;
+	uint32_t dropped;
+	uint32_t width, height, fps;
+} lc_ctx;
+
+/* ---------------------------------------------------------------- 平台锁 */
+
+#ifdef _WIN32
+static void *lc_lock_new(void) { CRITICAL_SECTION *c = malloc(sizeof *c); InitializeCriticalSection(c); return c; }
+static void lc_lock_free(void *l) { DeleteCriticalSection((CRITICAL_SECTION *)l); free(l); }
+static void lc_lock(void *l) { EnterCriticalSection((CRITICAL_SECTION *)l); }
+static void lc_unlock(void *l) { LeaveCriticalSection((CRITICAL_SECTION *)l); }
+static void *lc_cond_new(void) { return CreateEventA(NULL, FALSE, FALSE, NULL); }
+static void lc_cond_free(void *c) { CloseHandle((HANDLE)c); }
+static void lc_cond_wait(void *c, void *l) { LeaveCriticalSection((CRITICAL_SECTION *)l); WaitForSingleObject((HANDLE)c, 5); EnterCriticalSection((CRITICAL_SECTION *)l); }
+static void lc_cond_signal(void *c) { SetEvent((HANDLE)c); }
+#else
+static void *lc_lock_new(void) { pthread_mutex_t *m = malloc(sizeof *m); pthread_mutex_init(m, NULL); return m; }
+static void lc_lock_free(void *l) { pthread_mutex_destroy((pthread_mutex_t *)l); free(l); }
+static void lc_lock(void *l) { pthread_mutex_lock((pthread_mutex_t *)l); }
+static void lc_unlock(void *l) { pthread_mutex_unlock((pthread_mutex_t *)l); }
+static void *lc_cond_new(void) { pthread_cond_t *c = malloc(sizeof *c); pthread_cond_init(c, NULL); return c; }
+static void lc_cond_free(void *c) { pthread_cond_destroy((pthread_cond_t *)c); free(c); }
+static void lc_cond_wait(void *c, void *l)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_REALTIME, &ts);
+	ts.tv_nsec += 5 * 1000000L;
+	if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+	pthread_cond_timedwait((pthread_cond_t *)c, (pthread_mutex_t *)l, &ts);
+}
+static void lc_cond_signal(void *c) { pthread_cond_signal((pthread_cond_t *)c); }
+#endif
+
+/* ------------------------------------------------------------ 共享内存 */
+
+static void *lc_shm_open(const char *name, size_t bytes)
+{
+#ifdef _WIN32
+	HANDLE h = CreateFileMappingA(INVALID_HANDLE_VALUE, NULL,
+				      PAGE_READWRITE, 0, (DWORD)bytes, name);
+	if (!h) return NULL;
+	void *p = MapViewOfFile(h, FILE_MAP_ALL_ACCESS, 0, 0, bytes);
+	if (!p) CloseHandle(h);
+	return p;
+#else
+	int fd = shm_open(name[0] == '/' ? name : "/lancast", O_CREAT | O_RDWR, 0666);
+	if (fd < 0) return NULL;
+	if (ftruncate(fd, (off_t)bytes) != 0) { /* 尽量预分配，失败不致命 */ }
+	void *p = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	close(fd);
+	return (p == MAP_FAILED) ? NULL : p;
+#endif
+}
+
+/* ---------------------------------------------------------------- 发送 */
+
+static bool lc_connect(lc_ctx *c)
+{
+#ifdef _WIN32
+	static bool wsa_once = false;
+	if (!wsa_once) {
+		WSADATA w;
+		WSAStartup(MAKEWORD(2, 2), &w);
+		wsa_once = true;
+	}
+#endif
+	struct sockaddr_in sa;
+	memset(&sa, 0, sizeof sa);
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons((uint16_t)c->port);
+	if (inet_pton(AF_INET, c->ip, &sa.sin_addr) != 1) {
+		struct hostent *he = gethostbyname(c->ip);
+		if (!he) return false;
+		memcpy(&sa.sin_addr, he->h_addr, 4);
+	}
+	lc_sock s = socket(AF_INET, SOCK_STREAM, 0);
+	if (s == LC_INVALID) return false;
+	int one = 1, bufsz = 4 * 1024 * 1024;
+	setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
+	setsockopt(s, SOL_SOCKET, SO_SNDBUF, (const char *)&bufsz, sizeof bufsz);
+	if (connect(s, (struct sockaddr *)&sa, sizeof sa) != 0) {
+		lc_close(s);
+		return false;
+	}
+	c->sock = s;
+	c->connected = true;
+	return true;
+}
+
+static void lc_disconnect(lc_ctx *c)
+{
+	if (c->connected) {
+		lc_close(c->sock);
+		c->connected = false;
+	}
+}
+
+static bool lc_write_all(lc_ctx *c, const uint8_t *buf, size_t len)
+{
+	while (len) {
+		ssize_t n = send(c->sock, (const char *)buf, (int)len, 0);
+		if (n <= 0) {
+			c->connected = false;
+			return false;
+		}
+		buf += n;
+		len -= (size_t)n;
+	}
+	return true;
+}
+
+/* ---------------------------------------------------------------- 线程 */
+
+static void lc_worker(lc_ctx *c)
+{
+	uint64_t last = 0;
+	uint32_t fid = 0;
+	while (c->thread_run) {
+		lc_lock(c->ring_lock);
+		if (c->wr_seq == last) {
+			lc_cond_wait(c->ring_cond, c->ring_lock);
+			lc_unlock(c->ring_lock);
+			continue;
+		}
+		while (last < c->wr_seq) {
+			lc_slot *s = &c->ring[last % LC_SLOTS];
+			lc_hdr h;
+			memset(&h, 0, sizeof h);
+			h.magic = 0x5453434Cu; /* 'LCST' little-endian */
+			h.ver = 1;
+			h.type = (uint8_t)s->type;
+			h.flags = s->flags;
+			h.frame_id = fid++;
+			h.frame_size = s->size;
+			h.width = s->w;
+			h.height = s->h;
+			h.fps = (uint8_t)s->fps;
+			h.pts = s->pts;
+			lc_unlock(c->ring_lock);
+			if (!c->connected) {
+				if (!lc_connect(c)) {
+					lc_lock(c->ring_lock);
+					c->dropped += (uint32_t)(c->wr_seq - last);
+					last = c->wr_seq;
+					lc_unlock(c->ring_lock);
+					break;
+				}
+			}
+			if (lc_write_all(c, (uint8_t *)&h, sizeof h) &&
+			    lc_write_all(c, s->data, s->size)) {
+				c->total_bytes += sizeof h + s->size;
+				c->frames++;
+			}
+			lc_lock(c->ring_lock);
+			last++;
+		}
+		lc_unlock(c->ring_lock);
+	}
+}
+
+#ifdef _WIN32
+static DWORD WINAPI lc_thread_entry(LPVOID p) { lc_worker((lc_ctx *)p); return 0; }
+#else
+static void *lc_thread_entry(void *p) { lc_worker((lc_ctx *)p); return NULL; }
+#endif
+
+static void lc_thread_start(lc_ctx *c)
+{
+	c->thread_run = true;
+#ifdef _WIN32
+	c->thread = CreateThread(NULL, 0, lc_thread_entry, c, 0, NULL);
+#else
+	pthread_t *t = malloc(sizeof *t);
+	pthread_create(t, NULL, lc_thread_entry, c);
+	c->thread = t;
+#endif
+}
+
+static void lc_thread_stop(lc_ctx *c)
+{
+	c->thread_run = false;
+	lc_lock(c->ring_lock);
+	lc_cond_signal(c->ring_cond);
+	lc_unlock(c->ring_lock);
+#ifdef _WIN32
+	if (c->thread) { WaitForSingleObject((HANDLE)c->thread, 2000); CloseHandle((HANDLE)c->thread); }
+#else
+	if (c->thread) { pthread_join(*(pthread_t *)c->thread, NULL); free(c->thread); }
+#endif
+	c->thread = NULL;
+}
+
+/* ------------------------------------------------------- OBS 输出回调 */
+
+static const char *lc_get_name(void *unused)
+{
+	UNUSED_PARAMETER(unused);
+	return "LanCast 局域网直推（H.264）";
+}
+
+static void *lc_create(obs_data_t *settings, obs_output_t *output)
+{
+	lc_ctx *c = bzalloc(sizeof *c);
+	c->ring = bzalloc(sizeof(lc_slot) * LC_SLOTS);
+	c->ring_lock = lc_lock_new();
+	c->ring_cond = lc_cond_new();
+	c->port = 15999;
+	c->output = output;
+	obs_data_set_default_int(settings, "port", 15999);
+	obs_data_set_default_bool(settings, "shm", true);
+	obs_data_set_default_string(settings, "shm_name", "LanCastFrame");
+	blog(LOG_INFO, "[lancast] create, ring=%u bytes", (unsigned)(sizeof(lc_slot) * LC_SLOTS));
+	return c;
+}
+
+static void lc_destroy(void *data)
+{
+	lc_ctx *c = data;
+	if (c->active) {
+		lc_thread_stop(c);
+		lc_disconnect(c);
+	}
+	lc_lock_free(c->ring_lock);
+	lc_cond_free(c->ring_cond);
+#if defined(_WIN32)
+	if (c->shm) UnmapViewOfFile(c->shm);
+#else
+	if (c->shm) munmap(c->shm, LC_SHM_BYTES);
+#endif
+	bfree(c->ring);
+	bfree(c);
+}
+
+static void lc_update(void *data, obs_data_t *settings)
+{
+	lc_ctx *c = data;
+	const char *ip = obs_data_get_string(settings, "ip");
+	snprintf(c->ip, sizeof c->ip, "%s", ip ? ip : "");
+	c->port = (long)obs_data_get_int(settings, "port");
+	c->use_shm = obs_data_get_bool(settings, "shm");
+	const char *sn = obs_data_get_string(settings, "shm_name");
+	if (sn && *sn)
+		snprintf(c->shm_name, sizeof c->shm_name, "%s", sn);
+}
+
+static bool lc_start(void *data)
+{
+	lc_ctx *c = data;
+
+	if (!c->ip[0]) {
+		blog(LOG_ERROR, "[lancast] 未填大屏 IP");
+		return false;
+	}
+	if (!obs_output_can_begin_data_capture(c->output, 0))
+		return false;
+	if (!obs_output_initialize_encoders(c->output, 0))
+		return false;
+
+	struct obs_video_info ovi;
+	if (obs_get_video_info(&ovi)) {
+		c->width = ovi.base_width;
+		c->height = ovi.base_height;
+		c->fps = (uint32_t)(ovi.fps_den ? (ovi.fps_num / ovi.fps_den) : 30);
+	}
+
+	obs_encoder_t *e = obs_output_get_video_encoder(c->output);
+	if (e) {
+		uint8_t *extra = NULL;
+		size_t extra_size = 0;
+		if (obs_encoder_get_extra_data(e, &extra, &extra_size) && extra && extra_size) {
+			lc_lock(c->ring_lock);
+			lc_slot *s = &c->ring[c->wr_idx];
+			s->seq = c->wr_seq;
+			s->type = 2; /* SPS/PPS，先给接收端配解码器 */
+			s->size = (uint32_t)(extra_size > LC_SLOT_BYTES ? LC_SLOT_BYTES : extra_size);
+			memcpy(s->data, extra, s->size);
+			s->w = (uint16_t)c->width;
+			s->h = (uint16_t)c->height;
+			s->fps = c->fps;
+			s->pts = 0;
+			c->wr_idx = (c->wr_idx + 1) % LC_SLOTS;
+			c->wr_seq++;
+			lc_cond_signal(c->ring_cond);
+			lc_unlock(c->ring_lock);
+		}
+	}
+
+	if (c->use_shm && !c->shm) {
+		c->shm = lc_shm_open(c->shm_name, LC_SHM_BYTES);
+		if (c->shm)
+			blog(LOG_INFO, "[lancast] 共享内存 %s 已映射", c->shm_name);
+		else
+			blog(LOG_WARNING, "[lancast] 共享内存映射失败 %s", c->shm_name);
+	}
+
+	c->rd_seq = 0;
+	c->wr_seq = 0;
+	c->wr_idx = 0;
+	c->frames = 0;
+	c->total_bytes = 0;
+	c->dropped = 0;
+
+	if (!lc_connect(c)) {
+		blog(LOG_ERROR, "[lancast] 连不上 %s:%ld", c->ip, c->port);
+		return false;
+	}
+	lc_thread_start(c);
+	if (!obs_output_begin_data_capture(c->output, 0)) {
+		lc_thread_stop(c);
+		lc_disconnect(c);
+		return false;
+	}
+	c->active = true;
+	blog(LOG_INFO, "[lancast] 开始直推 -> %s:%ld (%ux%u@%u)", c->ip, c->port,
+	     c->width, c->height, c->fps);
+	return true;
+}
+
+static void lc_stop(void *data, uint64_t ts)
+{
+	lc_ctx *c = data;
+	UNUSED_PARAMETER(ts);
+	if (!c->active) return;
+	obs_output_end_data_capture(c->output);
+	lc_thread_stop(c);
+	lc_disconnect(c);
+	c->active = false;
+	blog(LOG_INFO, "[lancast] 停止，发 %u 帧 / %.1f MB / 丢 %u",
+	     c->frames, c->total_bytes / 1048576.0, c->dropped);
+}
+
+static void lc_encoded(void *data, struct encoder_packet *pkt)
+{
+	lc_ctx *c = data;
+	if (!pkt || pkt->type != OBS_ENCODER_VIDEO || !pkt->data || !pkt->size)
+		return;
+
+	/* 1) 命名共享内存：外部进程可零成本读最近一帧 */
+	if (c->shm) {
+		uint8_t *p = c->shm;
+		uint64_t *seq = (uint64_t *)p;
+		*seq = 0; /* 写中标记 */
+		uint32_t *meta = (uint32_t *)(p + 8);
+		uint8_t *body = p + 32;
+		size_t n = pkt->size > LC_SHM_BYTES - 32 ? LC_SHM_BYTES - 32 : pkt->size;
+		memcpy(body, pkt->data, n);
+		meta[0] = (uint32_t)n;
+		meta[1] = pkt->keyframe ? 1u : 0u;
+		meta[2] = c->width;
+		meta[3] = c->height;
+		*seq = c->shm_seq + 1;
+		c->shm_seq++;
+	}
+
+	/* 2) 环形缓冲 */
+	lc_lock(c->ring_lock);
+	if (c->wr_seq - c->rd_seq >= LC_SLOTS) {
+		/* 满：丢最旧，保证新帧不憋死 */
+		c->rd_seq++;
+		c->dropped++;
+	}
+	lc_slot *s = &c->ring[c->wr_idx];
+	s->seq = c->wr_seq;
+	s->type = 1;
+	s->size = (uint32_t)(pkt->size > LC_SLOT_BYTES ? LC_SLOT_BYTES : pkt->size);
+	s->flags = pkt->keyframe ? 1 : 0;
+	s->w = (uint16_t)c->width;
+	s->h = (uint16_t)c->height;
+	s->fps = c->fps;
+	s->pts = (uint64_t)pkt->pts;
+	memcpy(s->data, pkt->data, s->size);
+	c->wr_idx = (c->wr_idx + 1) % LC_SLOTS;
+	c->wr_seq++;
+	lc_cond_signal(c->ring_cond);
+	lc_unlock(c->ring_lock);
+}
+
+static uint64_t lc_bytes(void *data)
+{
+	lc_ctx *c = data;
+	return c->total_bytes;
+}
+
+static int lc_dropped(void *data)
+{
+	lc_ctx *c = data;
+	return (int)c->dropped;
+}
+
+/* --------------------------------------------------------------- 属性页 */
+
+static obs_properties_t *lc_props(void *data)
+{
+	lc_ctx *c = data;
+	obs_properties_t *p = obs_properties_create();
+	obs_properties_add_text(p, "ip", "大屏 IP（安卓接收端地址）", OBS_TEXT_DEFAULT);
+	obs_properties_add_int(p, "port", "端口（APP 默认 15999）", 1, 65535, 1);
+	obs_properties_add_bool(p, "shm", "把最近一帧镜像到命名共享内存");
+	obs_properties_add_text(p, "shm_name", "共享内存名（Windows 全局对象 / POSIX 名字）",
+				OBS_TEXT_DEFAULT);
+	return p;
+}
+
+static void lc_defaults(obs_data_t *s)
+{
+	obs_data_set_default_string(s, "ip", "");
+	obs_data_set_default_int(s, "port", 15999);
+	obs_data_set_default_bool(s, "shm", true);
+	obs_data_set_default_string(s, "shm_name", "LanCastFrame");
+}
+
+struct obs_output_info lancast_h264_info = {
+	.id = "lancast_h264",
+	.flags = OBS_OUTPUT_VIDEO | OBS_OUTPUT_ENCODED,
+	.get_name = lc_get_name,
+	.create = lc_create,
+	.destroy = lc_destroy,
+	.start = lc_start,
+	.stop = lc_stop,
+	.encoded_packet = lc_encoded,
+	.update = lc_update,
+	.get_defaults = lc_defaults,
+	.get_properties = lc_props,
+	.get_total_bytes = lc_bytes,
+	.get_dropped_frames = lc_dropped,
+	.encoded_video_codecs = "h264",
+	.protocols = "file",
+};
+
+EXPORT void obs_module_set_pointer(obs_module_t *module);
+EXPORT uint32_t obs_module_ver(void);
+EXPORT const char *obs_module_name(void);
+EXPORT const char *obs_module_description(void);
+
+EXPORT void obs_module_set_pointer(obs_module_t *module) { UNUSED_PARAMETER(module); }
+EXPORT uint32_t obs_module_ver(void) { return LIBOBS_API_VER; }
+EXPORT const char *obs_module_name(void) { return "LanCast"; }
+EXPORT const char *obs_module_description(void) { return "OBS 局域网直推（输出插件）"; }
+
+bool obs_module_load(void)
+{
+	obs_register_output(&lancast_h264_info);
+	blog(LOG_INFO, "[lancast] module loaded (output: lancast_h264)");
+	return true;
+}

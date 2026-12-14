@@ -1,0 +1,8 @@
+build/
+out/
+*.so
+*.dll
+*.zip
+*.exe
+*.keystore
+*.o
