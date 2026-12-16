@@ -60,6 +60,8 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
     GlView surfaceView;
     TextView overlay;
     Osd osd;
+    Banner banner;
+    int hudW, hudH; boolean hudOnce;
     RemoteCtl remote;
     TextView inputMask;
     FrameLayout root;
@@ -94,6 +96,12 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
         overlay.setPadding(24, 24, 24, 24);
         root.addView(overlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        banner = new Banner(this);
+        FrameLayout.LayoutParams blp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        int bm = (int) (12 * getResources().getDisplayMetrics().density);
+        blp.leftMargin = bm; blp.topMargin = bm;
+        root.addView(banner, blp);
         frameView = new FrameView(this);
         root.addView(frameView, 0, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -158,7 +166,40 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
     }
 
     void setOverlay(final String s) {
+        hideHud();
         ui.post(new Runnable() { public void run() { overlay.setText(s); } });
+    }
+
+    /**
+     * 左上角输入源信息框：HDMI 图标 + 设备名 / 分辨率 / 画面时钟（竖排）。
+     * 学电视切源的行为：只在连上或分辨率变化时弹一次，几秒后自己淡出；
+     * 设置里打开 Debug 调试字幕后改成常驻，并追加一行统计。
+     */
+    void showHud(final int w, final int hh, final String detail) {
+        ui.post(new Runnable() {
+            public void run() {
+                if (!sp.getBoolean("status", true)) {
+                    banner.setVisibility(View.GONE);
+                    overlay.setText("");
+                    return;
+                }
+                boolean persist = sp.getBoolean("debugosd", false);
+                boolean changed = (hudW != w || hudH != hh || !hudOnce);
+                banner.setInfo(sp.getString("name", Build.MODEL), w, hh, persist ? detail : null);
+                if (changed || persist) banner.popup(persist);
+                hudW = w; hudH = hh; hudOnce = true;
+                overlay.setText("");
+            }
+        });
+    }
+
+    void hideHud() {
+        ui.post(new Runnable() {
+            public void run() {
+                if (banner != null) banner.setVisibility(View.GONE);
+                hudOnce = false;
+            }
+        });
     }
 
     /** 把连接数报给无图标的 LanGuard，让它更新通知栏/磁贴 */
@@ -361,6 +402,7 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                     try { s.close(); } catch (Exception ignored) {}
                     if (client == s) {
                         client = null;
+                        hideHud();
                         notifyGuard(0, "");
                         setOverlay("LanCast 接收端\n连接已断开，等待重连 · 端口 " + port
                                 + "\n断开原因 " + (lastErr == null ? "对端关闭" : lastErr)
@@ -445,16 +487,15 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                             double sec = (now - statT0) / 1000.0;
                             final double mbps = (statBytes * 8.0 / 1e6) / sec;
                             final double f = statFrames / sec;
-                            setOverlay(String.format(Locale.US,
-                                    "LanCast 接收端\n来自 %s\n%d×%d @%d  解码 %s\n%.0f fps  %.1f Mbps  队列 %d\n音频 %d 帧 %d KB 音量 %d 轨道 %s\n收包 v%d a%d asc%d %s",
-                                    s.getInetAddress().getHostAddress(), w, h, fps,
-                                    decoder.codecName(), f, mbps, decoder.queued,
+                            String detail = String.format(Locale.US,
+                                    "%.0f fps · %.1f Mbps · 队列 %d · %s · 音频 %d帧 rms%d 轨%s · 包 v%d a%d asc%d%s",
+                                    f, mbps, decoder.queued, decoder.codecName(),
                                     audio == null ? 0 : audio.aFrames,
-                                    audio == null ? 0 : audio.aBytes / 1024,
                                     audio == null ? 0 : audio.aRms,
                                     audio == null ? "无" : (audio.track == null ? "未建" : String.valueOf(audio.track.getPlayState())),
                                     rxV, rxA, rxAsc,
-                                    (audio == null || audio.audioErr == null) ? "" : ("错误 " + audio.audioErr)));
+                                    (audio == null || audio.audioErr == null) ? "" : (" · 错误 " + audio.audioErr));
+                            showHud(w, h, detail);
                             statT0 = now; statBytes = 0; statFrames = 0;
                         }
                     }
@@ -673,9 +714,9 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
             if (dc != null && dc.codec == null)
                 note = "\n解码未建: " + (dc.err != null ? dc.err
                         : ("csd=" + (dc.csd == null ? 0 : dc.csd.length) + "B"));
-            setOverlay(String.format(Locale.US,
-                    "LanCast 接收端（TS）\n来自 %s\n%d×%d  解码 %s\n%.0f fps  %.1f Mbps  队列 %d%s",
-                    ip, fw, fh, cn, f, mbps, q, note));
+            showHud(fw, fh, String.format(Locale.US,
+                    "%.0f fps · %.1f Mbps · 队列 %d · %s%s", f, mbps, q, cn,
+                    note.replace("\n", " · ")));
             statT0 = now;
             statBytes = 0;
             statFrames = 0;
@@ -1403,12 +1444,12 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
     public String infoText() {
         String res = (decoder != null) ? (decoder.w + "×" + decoder.h) : "无信号";
         return "本机 " + localIp() + ":" + port + "\n接收端口 " + port + " · 遥控 15996\n画面 " + res
-                + "\n版本 1.3.2 · 支持 MPEG-TS";
+                + "\n版本 1.3.3 · 支持 MPEG-TS";
     }
 
     String remoteInfo() {
         String name = sp.getString("name", Build.MODEL);
-        return "REMOTE_OK|" + name + "|" + localIp() + "|" + port + "|1.3.2";
+        return "REMOTE_OK|" + name + "|" + localIp() + "|" + port + "|1.3.3";
     }
 
     /** 遥控指令入口；返回 true 表示认这条指令 */

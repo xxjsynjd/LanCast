@@ -68,6 +68,9 @@ public class SettingsActivity extends Activity {
         addRow("显示状态条", sp.getBoolean("status", true) ? "开" : "关", new View.OnClickListener() {
             public void onClick(View v) { toggle("status", sp.getBoolean("status", true)); }
         });
+        addRow("Debug 调试字幕（收包/音频统计）", sp.getBoolean("debugosd", false) ? "开" : "关", new View.OnClickListener() {
+            public void onClick(View v) { toggle("debugosd", sp.getBoolean("debugosd", false)); }
+        });
         addRow("断线自动重连", sp.getBoolean("reconn", true) ? "开" : "关", new View.OnClickListener() {
             public void onClick(View v) { toggle("reconn", sp.getBoolean("reconn", true)); }
         });
