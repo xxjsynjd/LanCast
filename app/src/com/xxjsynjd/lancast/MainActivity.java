@@ -5,6 +5,7 @@ import android.content.Context;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Paint;
 import android.graphics.RectF;
 import android.media.Image;
 import android.media.MediaCodec;
@@ -85,6 +86,9 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                 WindowManager.LayoutParams.FLAG_FULLSCREEN);
         if (getActionBar() != null) getActionBar().hide();
 
+        sp = getSharedPreferences("lancast", MODE_PRIVATE);
+        port = sp.getInt("port", PORT);
+
         root = new FrameLayout(this);
         surfaceView = new GlView(this);
         root.addView(surfaceView, new FrameLayout.LayoutParams(
@@ -103,6 +107,7 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
         blp.leftMargin = bm; blp.topMargin = bm;
         root.addView(banner, blp);
         frameView = new FrameView(this);
+        frameView.setFx(brightness() / 100f, contrast() / 100f);
         root.addView(frameView, 0, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         surfaceView.setVisibility(View.GONE);
@@ -114,8 +119,6 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
         wake.setReferenceCounted(false);
         wake.acquire();
 
-        sp = getSharedPreferences("lancast", MODE_PRIVATE);
-        port = sp.getInt("port", PORT);
         osd = new Osd(this, this);
         root.addView(osd, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -989,7 +992,24 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
         int bi;
         Bitmap bmp;
         final RectF dst = new RectF();
+        /** 亮度/对比度真的作用在画面上：Canvas 层用 ColorMatrix，GPU 混合，不改像素数组 */
+        final Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
+        final android.graphics.ColorMatrix cm = new android.graphics.ColorMatrix();
+        float fxB = 1f, fxC = 1f;
         FrameView(Context c) { super(c); setBackgroundColor(0xFF000000); }
+
+        void setFx(float b, float ct) {
+            fxB = b; fxC = ct;
+            float s = b * ct;
+            float off = 127.5f * b * (1f - ct);
+            cm.set(new float[]{
+                    s, 0, 0, 0, off,
+                    0, s, 0, 0, off,
+                    0, 0, s, 0, off,
+                    0, 0, 0, 1, 0});
+            paint.setColorFilter(new android.graphics.ColorMatrixColorFilter(cm));
+            invalidate();
+        }
 
         /** 只在 UI 线程调用：写这张、显那张，写和画永远不撞同一块内存 */
         void commit(int[] argb, int w, int h) {
@@ -1012,7 +1032,7 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
             float dw = bmp.getWidth() * k, dh = bmp.getHeight() * k;
             float dx = (getWidth() - dw) / 2f, dy = (getHeight() - dh) / 2f;
             dst.set(dx, dy, dx + dw, dy + dh);
-            c.drawBitmap(bmp, null, dst, null);
+            c.drawBitmap(bmp, null, dst, paint);
         }
     }
 
@@ -1395,15 +1415,19 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
     // ---------------------------------------------------------- OSD / 遥控
 
     void glApply() {
-        if (surfaceView == null) return;
-        surfaceView.setBrightness(brightness() / 100f);
-        surfaceView.setContrast(contrast() / 100f);
+        float b = brightness() / 100f, ct = contrast() / 100f;
+        if (frameView != null) frameView.setFx(b, ct);   // 真正上屏的是 FrameView
+        if (surfaceView != null) {                       // GlView 那条路不参与上屏，顺手同步
+            surfaceView.setBrightness(b);
+            surfaceView.setContrast(ct);
+        }
     }
 
-    public int brightness() { return sp.getInt("bright", 100); }
-    public int contrast() { return sp.getInt("contrast", 100); }
-    public int volume() { return sp.getInt("vol", 100); }
-    public boolean autoInput() { return sp.getBoolean("autoInput", true); }
+    /** sp 在 onCreate 后段才赋值（FrameView 先建），这里必须兜住 null，否则启动即 NPE 闪退 */
+    public int brightness() { return sp == null ? 100 : sp.getInt("bright", 100); }
+    public int contrast() { return sp == null ? 100 : sp.getInt("contrast", 100); }
+    public int volume() { return sp == null ? 100 : sp.getInt("vol", 100); }
+    public boolean autoInput() { return sp == null || sp.getBoolean("autoInput", true); }
 
     public void setBrightness(int v) {
         sp.edit().putInt("bright", v).apply();
@@ -1444,12 +1468,15 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
     public String infoText() {
         String res = (decoder != null) ? (decoder.w + "×" + decoder.h) : "无信号";
         return "本机 " + localIp() + ":" + port + "\n接收端口 " + port + " · 遥控 15996\n画面 " + res
-                + "\n版本 1.3.3 · 支持 MPEG-TS";
+                + "\n版本 " + RemoteCtl.VER + " · 支持 MPEG-TS";
     }
 
+    /** 遥控器握手回执：设备名 / IP / 视频端口 / 版本 / 当前亮度 / 对比度 / 音量 / 输入源 */
     String remoteInfo() {
         String name = sp.getString("name", Build.MODEL);
-        return "REMOTE_OK|" + name + "|" + localIp() + "|" + port + "|1.3.3";
+        return "REMOTE_OK|" + name + "|" + localIp() + "|" + port + "|" + RemoteCtl.VER
+                + "|" + brightness() + "|" + contrast() + "|" + volume()
+                + "|" + (autoInput() ? "AUTO" : "MANUAL");
     }
 
     /** 遥控指令入口；返回 true 表示认这条指令 */

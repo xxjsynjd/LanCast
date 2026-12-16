@@ -19,7 +19,7 @@ import java.net.InetSocketAddress;
 public class RemoteCtl implements Runnable {
 
     public static final int PORT = 15996;
-    static final String VER = "1.1.0";
+    static final String VER = "1.4.5";
 
     MainActivity act;
     DatagramSocket ds;
@@ -45,6 +45,15 @@ public class RemoteCtl implements Runnable {
         } catch (Exception ignored) {}
     }
 
+    /** 回执带上「调完之后」的真实值，遥控器直接照抄显示，不用自己算 */
+    String stateOf(String cmd) {
+        if (cmd.startsWith("BR")) return "|" + act.brightness();
+        if (cmd.startsWith("CT")) return "|" + act.contrast();
+        if (cmd.startsWith("VOL")) return "|" + act.volume();
+        if (cmd.startsWith("INPUT")) return "|" + (act.autoInput() ? "AUTO" : "MANUAL");
+        return "";
+    }
+
     public void run() {
         try {
             ds = new DatagramSocket(null);
@@ -64,7 +73,7 @@ public class RemoteCtl implements Runnable {
                     continue;
                 }
                 boolean ok = act.onRemote(cmd);
-                reply(p, (ok ? "ACK|" : "NAK|") + cmd);
+                reply(p, (ok ? "ACK|" : "NAK|") + cmd + stateOf(cmd));
             }
         } catch (Exception e) {
             Log.e("LanCast", "remote: " + e);

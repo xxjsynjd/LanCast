@@ -13,6 +13,8 @@ export PATH="$JAVA_HOME/bin:$PATH"
 APP="$HERE/app"
 OUT="$HERE/out"
 WORK="$HERE/build"
+# 版本号唯一来源：AndroidManifest.xml 的 versionName
+VER="$(grep -o 'android:versionName="[^"]*"' "$APP/AndroidManifest.xml" | head -1 | cut -d'"' -f2)"
 KS="$HERE/lancast.keystore"
 
 rm -rf "$WORK" "$OUT"
@@ -77,8 +79,8 @@ fi
 "$BT/apksigner" sign \
   --ks "$KS" --ks-pass pass:camstream --key-pass pass:camstream \
   --ks-key-alias camstream \
-  --out "$OUT/LanCast-Receiver-1.1.1.apk" \
+  --out "$OUT/LanCast-Receiver-$VER.apk" \
   "$WORK/aligned.apk"
 
-"$BT/apksigner" verify --print-certs "$OUT/LanCast-Receiver-1.1.1.apk" | head -3
-ls -lh "$OUT/LanCast-Receiver-1.1.1.apk" | awk '{print "产出：" $9 "  " $5}'
+"$BT/apksigner" verify --print-certs "$OUT/LanCast-Receiver-$VER.apk" | head -3
+ls -lh "$OUT/LanCast-Receiver-$VER.apk" | awk '{print "产出：" $9 "  " $5}'
