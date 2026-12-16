@@ -11,6 +11,9 @@
  *   全程不落盘、不二次编码、不监听端口。
  *
  * 协议：每帧 = 32 字节头 + 裸 H.264 Annex-B 数据（一次 write）。
+ *
+ * 作者 / Author：沈诗淳（xxjsynjd） <https://github.com/xxjsynjd>
+ * 主页 / 跨平台 ID：信息技术疑难解答 · 项目：CamStream / LanCast / OBS-Studio-For-Termux
  */
 
 #define WIN32_LEAN_AND_MEAN

@@ -1,5 +1,7 @@
 # LanCast —— OBS 局域网直推（输出插件）
 
+> 作者：**沈诗淳**（GitHub [`xxjsynjd`](https://github.com/xxjsynjd)）· 全网 ID「信息技术疑难解答」· 2006 年生 · 江苏商贸职业学院
+
 > 与 CamStream 一起作为反电诈工具集的一部分：CamStream 管「谁能取到你的画面」，LanCast 管「你的画面怎么送出去、走不走公网」。
 
 把 OBS 的画面**不经过任何监听端口**，直接从输出内存走局域网推给安卓大屏。
