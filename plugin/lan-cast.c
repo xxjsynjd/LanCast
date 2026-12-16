@@ -20,6 +20,7 @@
 #define NOMINMAX
 #include <obs-module.h>
 #include <obs-output.h>
+#include <obs-frontend-api.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,7 +54,7 @@ typedef int lc_sock;
 #define LC_GUARD_PORT 15997
 #define LC_MAX_DEV 16
 
-#define LC_SLOTS 8
+#define LC_SLOTS 64
 #define LC_SLOT_BYTES (1024 * 1024)
 #define LC_SHM_BYTES (1024 * 1024)
 
@@ -100,6 +101,7 @@ typedef struct {
 	bool use_shm;
 	bool verbose;
 	bool audio;
+	bool sent_csd;
 	uint32_t audio_sr, audio_ch;
 
 	obs_output_t *output;
@@ -420,17 +422,16 @@ static void lc_enqueue(lc_ctx *c, uint32_t type, const uint8_t *data, size_t siz
 
 static void lc_worker(lc_ctx *c)
 {
-	uint64_t last = 0;
 	uint32_t fid = 0;
 	while (c->thread_run) {
 		lc_lock(c->ring_lock);
-		if (c->wr_seq == last) {
+		if (c->wr_seq == c->rd_seq) {
 			lc_cond_wait(c->ring_cond, c->ring_lock);
 			lc_unlock(c->ring_lock);
 			continue;
 		}
-		while (last < c->wr_seq) {
-			lc_slot *s = &c->ring[last % LC_SLOTS];
+		while (c->rd_seq < c->wr_seq) {
+			lc_slot *s = &c->ring[c->rd_seq % LC_SLOTS];
 			lc_hdr h;
 			memset(&h, 0, sizeof h);
 			h.magic = 0x5453434Cu; /* 'LCST' little-endian */
@@ -447,8 +448,8 @@ static void lc_worker(lc_ctx *c)
 			if (!c->connected) {
 				if (!lc_connect(c)) {
 					lc_lock(c->ring_lock);
-					c->dropped += (uint32_t)(c->wr_seq - last);
-					last = c->wr_seq;
+					c->dropped += (uint32_t)(c->wr_seq - c->rd_seq);
+					c->rd_seq = c->wr_seq;
 					lc_unlock(c->ring_lock);
 					break;
 				}
@@ -459,7 +460,7 @@ static void lc_worker(lc_ctx *c)
 				c->frames++;
 			}
 			lc_lock(c->ring_lock);
-			last++;
+			c->rd_seq++;
 		}
 		lc_unlock(c->ring_lock);
 	}
@@ -578,6 +579,7 @@ static bool lc_start(void *data)
 	c->frames = 0;
 	c->total_bytes = 0;
 	c->dropped = 0;
+	c->sent_csd = false;
 
 	struct obs_video_info ovi;
 	if (obs_get_video_info(&ovi)) {
@@ -588,6 +590,11 @@ static bool lc_start(void *data)
 
 	obs_encoder_t *e = obs_output_get_video_encoder(c->output);
 	if (e) {
+		uint32_t ew = obs_encoder_get_width(e), eh = obs_encoder_get_height(e);
+		if (ew && eh) {
+			c->width = ew;
+			c->height = eh;
+		}
 		uint8_t *extra = NULL;
 		size_t extra_size = 0;
 		if (obs_encoder_get_extra_data(e, &extra, &extra_size) && extra && extra_size) {
@@ -617,10 +624,25 @@ static bool lc_start(void *data)
 			blog(LOG_WARNING, "[lancast] 共享内存映射失败 %s", c->shm_name);
 	}
 
-	if (!lc_connect(c)) {
-		blog(LOG_ERROR, "[lancast] 连不上 %s:%ld", c->ip, c->port);
-		return false;
+	if (!lc_connect(c))
+		blog(LOG_WARNING, "[lancast] 首次连不上 %s:%ld，先开始编码、后台自动重连", c->ip, c->port);
+	/* 兜底：extradata 取不到时，按 OBS 音频设置自己拼 AudioSpecificConfig(LC) */
+	if (c->audio) {
+		struct obs_audio_info ai;
+		if (obs_get_audio_info(&ai)) {
+			static const int srt[13] = {96000, 88200, 64000, 48000, 44100, 32000,
+						    24000, 22050, 16000, 12000, 11025, 8000, 7350};
+			int sf = 3;
+			for (int i = 0; i < 13; i++)
+				if (srt[i] == ai.samples_per_sec) sf = i;
+			uint8_t asc[2];
+			asc[0] = (uint8_t)((2 << 3) | (sf >> 1));
+			asc[1] = (uint8_t)(((sf & 1) << 7) | (2 << 3));
+			lc_enqueue(c, 4, asc, sizeof asc, 0, true, 0, 0);
+			blog(LOG_INFO, "[lancast] 兜底 ASC 已入队（%d Hz 立体声 LC）", ai.samples_per_sec);
+		}
 	}
+
 	lc_thread_start(c);
 	if (!obs_output_begin_data_capture(c->output, 0)) {
 		lc_thread_stop(c);
@@ -661,6 +683,27 @@ static void lc_encoded(void *data, struct encoder_packet *pkt)
 	}
 	if (pkt->type != OBS_ENCODER_VIDEO)
 		return;
+
+	/* 首个关键帧里把 SPS+PPS 抽出来当 csd 发一次（extradata 不可靠） */
+	if (pkt->keyframe && !c->sent_csd) {
+		size_t sps = 0, pps_end = 0;
+		for (size_t i = 0; i + 4 < pkt->size; i++) {
+			if (pkt->data[i] == 0 && pkt->data[i + 1] == 0 && pkt->data[i + 2] == 1) {
+				int t = pkt->data[i + 3] & 0x1f;
+				if (t == 7 && !sps) sps = i;
+				else if (t == 8 && sps) {
+					pps_end = i; /* 8 之后的下一个 NAL 起点 */
+					break;
+				}
+			}
+		}
+		if (pps_end > sps && pps_end <= pkt->size) {
+			lc_enqueue(c, 2, pkt->data + sps, pps_end - sps, 0, true,
+				   (uint16_t)c->width, (uint16_t)c->height);
+			c->sent_csd = true;
+			blog(LOG_INFO, "[lancast] 关键帧抽出 csd %zu 字节", pps_end - sps);
+		}
+	}
 
 	/* 1) 命名共享内存：外部进程可零成本读最近一帧（只镜像视频） */
 	if (c->shm) {
@@ -764,6 +807,187 @@ static void lc_defaults(obs_data_t *s)
 	obs_data_set_default_string(s, "shm_name", "LanCastFrame");
 }
 
+/* ------------------------------------------------- 前端入口（工具菜单项） */
+/* OBS 30 之后「录像类型」只剩「标准」「自定义输出(FFmpeg)」两项，第三方 output
+ * 在设置界面里根本没有入口。这里绕开设置：注册一个工具菜单项，点一下就用主画面
+ * 现场建一套 lancast_h264 输出，点第二下停。 */
+static obs_output_t *lc_ui_out;
+static obs_encoder_t *lc_ui_venc;
+static obs_encoder_t *lc_ui_aenc;
+static bool lc_ui_running;
+
+static void lc_ui_release(void)
+{
+	if (lc_ui_out) {
+		obs_output_release(lc_ui_out);
+		lc_ui_out = NULL;
+	}
+	if (lc_ui_venc) {
+		obs_encoder_release(lc_ui_venc);
+		lc_ui_venc = NULL;
+	}
+	if (lc_ui_aenc) {
+		obs_encoder_release(lc_ui_aenc);
+		lc_ui_aenc = NULL;
+	}
+}
+
+static bool lc_ui_target(char *ip, size_t ip_len, long *port)
+{
+	const char *home = getenv("HOME");
+	char path[256];
+	FILE *f;
+	char line[64];
+
+	if (!home || !*home)
+		return false;
+	snprintf(path, sizeof path, "%s/.config/obs-studio/plugins/lancast/target", home);
+	f = fopen(path, "r");
+	if (!f)
+		return false;
+	if (fgets(line, sizeof line, f)) {
+		char a[24] = "";
+		long p = 0;
+		if (sscanf(line, "%23[^:]:%ld", a, &p) >= 1 && a[0]) {
+			snprintf(ip, ip_len, "%s", a);
+			if (p > 0 && p < 65536)
+				*port = p;
+			fclose(f);
+			blog(LOG_INFO, "[lancast] 采用固定目标 %s:%ld（来自 target 文件）", ip, *port);
+			return true;
+		}
+	}
+	fclose(f);
+	return false;
+}
+
+static bool lc_ui_start(void)
+{
+	lc_ctx *probe = bzalloc(sizeof *probe);
+	char ip[24] = "";
+	long port = 15999;
+
+	/* 1) 先看你钉死的目标，2) 再去广播里找 */
+	if (!lc_ui_target(ip, sizeof ip, &port)) {
+		lc_discover(probe);
+		for (int i = 0; i < probe->ndev; i++)
+			blog(LOG_INFO, "[lancast] 发现接收端：%s %s:%ld", probe->devs[i].name,
+			     probe->devs[i].ip, probe->devs[i].port);
+		if (probe->ndev > 0) {
+			snprintf(ip, sizeof ip, "%s", probe->devs[0].ip);
+			port = probe->devs[0].port;
+		}
+	}
+	bfree(probe);
+	if (!ip[0]) {
+		blog(LOG_ERROR, "[lancast] 局域网里没发现接收端（15998 广播无应答）");
+		return false;
+	}
+
+	obs_data_t *vs = obs_data_create();
+	obs_data_set_int(vs, "bitrate", 2500);
+	obs_data_set_string(vs, "rate_control", "CBR");
+	obs_data_set_int(vs, "keyint_sec", 1);
+	obs_data_set_string(vs, "preset", "ultrafast");
+	obs_data_set_string(vs, "profile", "high");
+	lc_ui_venc = obs_video_encoder_create("obs_x264", "lancast_v", vs, NULL);
+	obs_data_release(vs);
+	if (!lc_ui_venc) {
+		blog(LOG_ERROR, "[lancast] 建不出 x264 编码器");
+		return false;
+	}
+	/* 平板 7.5G 内存，取流那路已经吃到 1.3G；这里降到 960x540 再编，别去抢内存 */
+	obs_encoder_set_scaled_size(lc_ui_venc, 960, 540);
+	obs_encoder_set_video(lc_ui_venc, obs_get_video());
+
+	/* 音频：ffmpeg_aac 编 OBS 的混音总线（桌面音频 + 麦克风），和画面同一条 TCP */
+	lc_ui_aenc = NULL;
+	{
+		obs_data_t *as = obs_data_create();
+		obs_data_set_int(as, "bitrate", 128);
+		lc_ui_aenc = obs_audio_encoder_create("ffmpeg_aac", "lancast_a", as, 0, NULL);
+		obs_data_release(as);
+		if (lc_ui_aenc) {
+			obs_encoder_set_audio(lc_ui_aenc, obs_get_audio());
+			blog(LOG_INFO, "[lancast] 音频编码器就绪：ffmpeg_aac 128k");
+		} else {
+			blog(LOG_WARNING, "[lancast] ffmpeg_aac 建不出来，只推画面");
+		}
+	}
+
+	obs_data_t *os = obs_data_create();
+	obs_data_set_string(os, "ip", ip);
+	obs_data_set_int(os, "port", port);
+	obs_data_set_bool(os, "audio", true);
+	lc_ui_out = obs_output_create("lancast_h264", "lancast_ui", os, NULL);
+	if (lc_ui_out)
+		obs_output_update(lc_ui_out, os); /* 显式下发 settings：create 不保证会回调 update */
+	obs_data_release(os);
+	if (!lc_ui_out) {
+		blog(LOG_ERROR, "[lancast] 建不出 lancast_h264 输出");
+		lc_ui_release();
+		return false;
+	}
+
+	obs_output_set_video_encoder(lc_ui_out, lc_ui_venc);
+	if (lc_ui_aenc)
+		obs_output_set_audio_encoder(lc_ui_out, lc_ui_aenc, 0);
+
+	if (!obs_output_start(lc_ui_out)) {
+		blog(LOG_ERROR, "[lancast] 启动失败 -> %s:%ld", ip, port);
+		lc_ui_release();
+		return false;
+	}
+	lc_ui_running = true;
+	blog(LOG_INFO, "[lancast] 工具菜单：开始投屏 -> %s:%ld", ip, port);
+	return true;
+}
+
+static void lc_ui_stop(void)
+{
+	if (!lc_ui_running)
+		return;
+	obs_output_stop(lc_ui_out);
+	lc_ui_release();
+	lc_ui_running = false;
+	blog(LOG_INFO, "[lancast] 工具菜单：停止投屏");
+}
+
+/* 读 ~/.config/obs-studio/plugins/lancast/<name> 是否存在（用于 autostart 开关） */
+static bool lc_flag(const char *name)
+{
+	char path[512];
+	const char *home = getenv("HOME");
+	if (!home) return false;
+	snprintf(path, sizeof path, "%s/.config/obs-studio/plugins/lancast/%s", home, name);
+	FILE *f = fopen(path, "rb");
+	if (!f) return false;
+	fclose(f);
+	return true;
+}
+
+static void lc_ui_menu_cb(void *private_data)
+{
+	UNUSED_PARAMETER(private_data);
+	if (lc_ui_running)
+		lc_ui_stop();
+	else
+		lc_ui_start();
+}
+
+static void lc_frontend_event(enum obs_frontend_event event, void *private_data)
+{
+	UNUSED_PARAMETER(private_data);
+	if (event == OBS_FRONTEND_EVENT_FINISHED_LOADING) {
+		obs_frontend_add_tools_menu_item("投屏到大屏（LanCast）", lc_ui_menu_cb, NULL);
+		if (lc_flag("autostart")) {
+			blog(LOG_INFO, "[lancast] 检测到 autostart 标记，自动开始投屏");
+			if (!lc_ui_start())
+				blog(LOG_WARNING, "[lancast] autostart 启动失败");
+		}
+	}
+}
+
 struct obs_output_info lancast_h264_info = {
 	.id = "lancast_h264",
 	.flags = OBS_OUTPUT_VIDEO | OBS_OUTPUT_AUDIO | OBS_OUTPUT_ENCODED,
@@ -796,6 +1020,7 @@ EXPORT const char *obs_module_description(void) { return "OBS 局域网直推（
 bool obs_module_load(void)
 {
 	obs_register_output(&lancast_h264_info);
-	blog(LOG_INFO, "[lancast] module loaded (output: lancast_h264)");
+	obs_frontend_add_event_callback(lc_frontend_event, NULL);
+	blog(LOG_INFO, "[lancast] module loaded (output: lancast_h264，工具菜单将出现「投屏到大屏」)");
 	return true;
 }

@@ -192,6 +192,30 @@ public class GlView extends GLSurfaceView implements GLSurfaceView.Renderer,
         requestRender();
     }
 
+
+    /** 解码器输出的 SurfaceTexture buffer 尺寸：不对齐会让 configure 直接抛无消息的 IllegalArgumentException */
+    public void setVideoSize(final int w, final int h) {
+        final java.util.concurrent.CountDownLatch latch =
+                new java.util.concurrent.CountDownLatch(1);
+        queueEvent(new Runnable() {
+            public void run() {
+                try {
+                    if (st != null) {
+                        st.setDefaultBufferSize(w, h);
+                        Log.i(TAG, "surface buffer " + w + "x" + h);
+                    }
+                } catch (Throwable t) {
+                    Log.w(TAG, "setDefaultBufferSize: " + t);
+                } finally {
+                    latch.countDown();
+                }
+            }
+        });
+        try {
+            latch.await(800, java.util.concurrent.TimeUnit.MILLISECONDS);
+        } catch (Throwable ignored) {}
+    }
+
     public void releaseGl() {
         try { if (surf != null) surf.release(); } catch (Exception ignored) {}
         try { if (st != null) st.release(); } catch (Exception ignored) {}

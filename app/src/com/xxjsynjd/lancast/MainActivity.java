@@ -1,7 +1,12 @@
 package com.xxjsynjd.lancast;
 
 import android.app.Activity;
+import android.content.Context;
+import android.graphics.Bitmap;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.RectF;
+import android.media.Image;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.os.Bundle;
@@ -23,6 +28,7 @@ import java.net.InetAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Locale;
 import java.util.concurrent.LinkedBlockingQueue;
 import android.media.AudioFormat;
@@ -67,6 +73,7 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
     PowerManager.WakeLock wake;
     Handler ui = new Handler(Looper.getMainLooper());
     long statT0, statBytes, statFrames;
+    volatile String lastErr;
 
     @Override
     protected void onCreate(Bundle b) {
@@ -87,6 +94,10 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
         overlay.setPadding(24, 24, 24, 24);
         root.addView(overlay, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        frameView = new FrameView(this);
+        root.addView(frameView, 0, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        surfaceView.setVisibility(View.GONE);
         setContentView(root);
 
         surfaceView.setListener(this);
@@ -325,18 +336,57 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
         }
         readThread = new Thread(new Runnable() {
             public void run() {
-                DataInputStream in;
-                try { in = new DataInputStream(s.getInputStream()); } catch (Exception e) { return; }
-                byte[] hdr = new byte[HDR];
-                byte[] buf = new byte[4 * 1024 * 1024];
-                statT0 = System.currentTimeMillis();
-                statBytes = 0; statFrames = 0;
                 try {
-                    while (running && client == s) {
+                    java.io.PushbackInputStream pin =
+                            new java.io.PushbackInputStream(s.getInputStream(), 4);
+                    byte[] head = new byte[4];
+                    int got = 0;
+                    while (got < 4) {
+                        int r = pin.read(head, got, 4 - got);
+                        if (r < 0) { Log.w(TAG, "连上即断开"); return; }
+                        got += r;
+                    }
+                    pin.unread(head, 0, 4);
+                    if ((head[0] & 0xff) == 0x47) {
+                        Log.i(TAG, "识别为 MPEG-TS 流（OBS / ffmpeg 原生输出）");
+                        new TsDemux(s, pin).run();
+                    } else {
+                        Log.i(TAG, "识别为 LanCast 私有帧格式");
+                        lcstLoop(s, pin);
+                    }
+                } catch (Throwable e) {
+                    Log.w(TAG, "read end: " + e);
+                    lastErr = e.getClass().getSimpleName() + ": " + e.getMessage();
+                } finally {
+                    try { s.close(); } catch (Exception ignored) {}
+                    if (client == s) {
+                        client = null;
+                        notifyGuard(0, "");
+                        setOverlay("LanCast 接收端\n连接已断开，等待重连 · 端口 " + port
+                                + "\n断开原因 " + (lastErr == null ? "对端关闭" : lastErr)
+                                + "\n本机 " + localIp());
+                    }
+                }
+            }
+        }, "read");
+        readThread.start();
+    }
+
+    /** 老通路：LanCast 私有 32 字节头 + Annex-B */
+    int rxV, rxA, rxAsc;
+
+    void lcstLoop(Socket s, java.io.InputStream raw) {
+        DataInputStream in = new DataInputStream(raw);
+        byte[] hdr = new byte[HDR];
+        byte[] buf = new byte[4 * 1024 * 1024];
+        statT0 = System.currentTimeMillis();
+        statBytes = 0; statFrames = 0;
+        try {
+            while (running && client == s) {
                         in.readFully(hdr, 0, HDR);
-                        ByteBuffer hb = ByteBuffer.wrap(hdr); // 小端解析
+                        ByteBuffer hb = ByteBuffer.wrap(hdr).order(ByteOrder.LITTLE_ENDIAN); // 小端解析
                         int magic = hb.getInt();
-                        if (magic != MAGIC) { Log.e(TAG, "bad magic " + Integer.toHexString(magic)); break; }
+                        if (magic != MAGIC) { lastErr = "坏 magic 0x" + Integer.toHexString(magic); Log.e(TAG, lastErr); break; }
                         int ver = hb.get() & 0xff;
                         int type = hb.get() & 0xff;
                         int flags = hb.get() & 0xff;
@@ -349,34 +399,44 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                         hb.get(); // rsv2
                         long pts = hb.getLong();
                         hb.getShort(); // rsv3
-                        if (size <= 0 || size > buf.length) { Log.e(TAG, "bad size " + size); break; }
+                        if (size <= 0 || size > buf.length) { lastErr = "坏帧长 " + size; Log.e(TAG, lastErr); break; }
                         in.readFully(buf, 0, size);
 
-                        if (type == 2) { // SPS/PPS
-                            decoder = new Decoder(surface, w, h);
-                            decoder.setCsd(copyOf(buf, size));
-                            Log.i(TAG, "csd " + size + "B " + w + "x" + h);
-                            continue;
-                        }
-                        if (type == 4) { // 音频配置 ASC
-                            if (audio == null) audio = new AudioPlayer();
-                            audio.setAsc(copyOf(buf, size));
-                            Log.i(TAG, "asc " + size + "B");
-                            continue;
-                        }
-                        if (type == 3) { // AAC 帧
-                            if (audio == null) audio = new AudioPlayer();
-                            audio.push(copyOf(buf, size));
-                            continue;
-                        }
-                        if (type != 1) continue;
+                        try {
+                            if (type == 3) rxA++;
+                            if (type == 4) rxAsc++;
+                            if (type == 1) rxV++;
+                            if (type == 2) { // SPS/PPS
+                                decoder = new Decoder(w, h);
+                                decoder.setCsd(copyOf(buf, size));
+                                Log.i(TAG, "csd " + size + "B " + w + "x" + h);
+                                continue;
+                            }
+                            if (type == 4) { // 音频配置 ASC
+                                if (audio == null) audio = new AudioPlayer();
+                                audio.setAsc(copyOf(buf, size));
+                                Log.i(TAG, "asc " + size + "B");
+                                continue;
+                            }
+                            if (type == 3) { // AAC 帧
+                                if (audio == null) audio = new AudioPlayer();
+                                audio.push(copyOf(buf, size));
+                                continue;
+                            }
+                            if (type != 1) continue;
 
-                        if (decoder == null || decoder.w != w || decoder.h != h) {
-                            decoder = new Decoder(surface, w, h);
+                            if (decoder == null || decoder.w != w || decoder.h != h) {
+                                decoder = new Decoder(w, h);
+                            }
+                            byte[] csd = findCsd(buf, size);
+                            if (csd != null && decoder.csd == null) decoder.setCsd(csd);
+                            decoder.push(buf, size, pts / 1000L, (flags & 1) != 0);
+                        } catch (Throwable te) {
+                            // 单帧/单包失败不许拖垮整条流
+                            lastErr = te.getClass().getSimpleName() + ": " + te.getMessage();
+                            Log.w(TAG, "帧处理异常(已跳过): " + te);
+                            continue;
                         }
-                        byte[] csd = findCsd(buf, size);
-                        if (csd != null && decoder.csd == null) decoder.setCsd(csd);
-                        decoder.push(buf, size, pts / 1000L, (flags & 1) != 0);
 
                         applyScale(w, h);
                         statBytes += size; statFrames++;
@@ -386,25 +446,383 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                             final double mbps = (statBytes * 8.0 / 1e6) / sec;
                             final double f = statFrames / sec;
                             setOverlay(String.format(Locale.US,
-                                    "LanCast 接收端\n来自 %s\n%d×%d @%d  解码 %s\n%.0f fps  %.1f Mbps  队列 %d",
+                                    "LanCast 接收端\n来自 %s\n%d×%d @%d  解码 %s\n%.0f fps  %.1f Mbps  队列 %d\n音频 %d 帧 %d KB 音量 %d 轨道 %s\n收包 v%d a%d asc%d %s",
                                     s.getInetAddress().getHostAddress(), w, h, fps,
-                                    decoder.codecName(), f, mbps, decoder.queued));
+                                    decoder.codecName(), f, mbps, decoder.queued,
+                                    audio == null ? 0 : audio.aFrames,
+                                    audio == null ? 0 : audio.aBytes / 1024,
+                                    audio == null ? 0 : audio.aRms,
+                                    audio == null ? "无" : (audio.track == null ? "未建" : String.valueOf(audio.track.getPlayState())),
+                                    rxV, rxA, rxAsc,
+                                    (audio == null || audio.audioErr == null) ? "" : ("错误 " + audio.audioErr)));
                             statT0 = now; statBytes = 0; statFrames = 0;
                         }
                     }
-                } catch (Exception e) {
-                    Log.w(TAG, "read end: " + e);
-                } finally {
-                    try { s.close(); } catch (Exception ignored) {}
-                    if (client == s) {
-                        client = null;
-                        notifyGuard(0, "");
-                        setOverlay("LanCast 接收端\n连接已断开，等待重连 · 端口 " + PORT + "\n本机 " + localIp());
+        } catch (Exception e) {
+            lastErr = e.getClass().getSimpleName() + ": " + e.getMessage();
+            Log.w(TAG, "私有帧通路结束: " + e);
+        }
+    }
+
+    // ---------------------------------------------------------- MPEG-TS 收流
+
+    /**
+     * 接 OBS / ffmpeg 的原生输出（MPEG-TS over TCP，188 字节包）。
+     * PAT/PMT 找 PID → PES 里抽 H.264 Annex-B 喂 MediaCodec，AAC 按 ADTS 逐帧喂播放器。
+     */
+    class TsDemux {
+        static final int TS_PKT = 188;
+        Socket sock;
+        java.io.InputStream in;
+        final byte[] pkt = new byte[TS_PKT];
+        int pmtPid = -1, vPid = -1, aPid = -1;
+        final byte[] pes = new byte[TS_PKT * 1024];
+        int pesLen = 0, pesPid = -1;
+        int vW = 0, vH = 0;
+        Decoder demuxDec;
+        boolean haveKey;
+        int skipped;
+        long frames = 0;
+        byte[] lastCsd;
+
+        TsDemux(Socket s, java.io.InputStream src) {
+            sock = s;
+            in = src;
+            statT0 = System.currentTimeMillis();
+            statBytes = 0;
+            statFrames = 0;
+        }
+
+        void run() {
+            try {
+                while (running && client == sock) {
+                    if (!readPacket()) break;
+                    handle();
+                }
+            } catch (Throwable e) {
+                Log.w(TAG, "ts 结束: " + e);
+            }
+        }
+
+        boolean readPacket() throws java.io.IOException {
+            int got = 0;
+            while (got < TS_PKT) {
+                int r = in.read(pkt, got, TS_PKT - got);
+                if (r < 0) return false;
+                got += r;
+            }
+            if (pkt[0] == 0x47) return true;
+            Log.w(TAG, "丢同步，重新找同步字节");
+            int b;
+            while ((b = in.read()) >= 0) {
+                if (b == 0x47) {
+                    pkt[0] = 0x47;
+                    got = 1;
+                    while (got < TS_PKT) {
+                        int r = in.read(pkt, got, TS_PKT - got);
+                        if (r < 0) return false;
+                        got += r;
+                    }
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        void handle() {
+            int pusi = (pkt[1] >> 6) & 1;
+            int pid = ((pkt[1] & 0x1f) << 8) | pkt[2];
+            int afc = (pkt[3] >> 4) & 3;
+            if (afc == 0 || afc == 2) return;
+            int off = 4;
+            if (afc == 3) off = 5 + (pkt[4] & 0xff);
+            if (off >= TS_PKT) return;
+
+            if (pid == 0) { parsePat(off, pusi); return; }
+            if (pid == pmtPid) { parsePmt(off, pusi); return; }
+            if (pid != vPid && pid != aPid) return;
+
+            if (pusi != 0) {
+                flushPes();
+                pesPid = pid;
+                pesLen = 0;
+                int hl = pesHeaderLen(off);
+                if (hl < 0) { pesPid = -1; return; }
+                off += hl;
+            } else if (pesPid != pid) {
+                return;
+            }
+            int n = TS_PKT - off;
+            if (pesLen + n <= pes.length) {
+                System.arraycopy(pkt, off, pes, pesLen, n);
+                pesLen += n;
+            }
+        }
+
+        int pesHeaderLen(int off) {
+            if (off + 9 > TS_PKT) return -1;
+            if (pkt[off] != 0 || pkt[off + 1] != 0 || pkt[off + 2] != 1) return -1;
+            int flags = pkt[off + 7] & 0xff;
+            int hl = 9;
+            if ((flags & 0x80) != 0) hl += 5;
+            if ((flags & 0x40) != 0) hl += 5;
+            if (off + hl > TS_PKT) return -1;
+            return hl;
+        }
+
+        void parsePat(int off, int pusi) {
+            if (pusi == 0) return;
+            int p = off + 1 + (pkt[off] & 0xff);
+            if (p + 12 > TS_PKT || pkt[p] != 0x00) return;
+            int end = p + 3 + (((pkt[p + 1] & 0x0f) << 8) | pkt[p + 2]) - 4;
+            if (end > TS_PKT) end = TS_PKT;
+            for (int i = p + 8; i + 4 <= end; i += 4) {
+                int prog = ((pkt[i] & 0xff) << 8) | (pkt[i + 1] & 0xff);
+                if (prog == 0) continue;
+                pmtPid = ((pkt[i + 2] & 0x1f) << 8) | (pkt[i + 3] & 0xff);
+                Log.i(TAG, "PAT → PMT pid " + pmtPid);
+                return;
+            }
+        }
+
+        void parsePmt(int off, int pusi) {
+            if (pusi == 0) return;
+            int p = off + 1 + (pkt[off] & 0xff);
+            if (p + 12 > TS_PKT || pkt[p] != 0x02) return;
+            int end = p + 3 + (((pkt[p + 1] & 0x0f) << 8) | pkt[p + 2]) - 4;
+            if (end > TS_PKT) end = TS_PKT;
+            int piLen = ((pkt[p + 10] & 0x0f) << 8) | (pkt[p + 11] & 0xff);
+            int i = p + 12 + piLen;
+            while (i + 5 <= end) {
+                int type = pkt[i] & 0xff;
+                int ep = ((pkt[i + 1] & 0x1f) << 8) | (pkt[i + 2] & 0xff);
+                int esLen = ((pkt[i + 3] & 0x0f) << 8) | (pkt[i + 4] & 0xff);
+                if (type == 0x1b && vPid < 0) {
+                    vPid = ep;
+                    Log.i(TAG, "视频 PID " + ep + " (H.264)");
+                } else if ((type == 0x0f || type == 0x11) && aPid < 0) {
+                    aPid = ep;
+                    Log.i(TAG, "音频 PID " + ep + " (AAC)");
+                }
+                i += 5 + esLen;
+            }
+        }
+
+        void flushPes() {
+            if (pesPid >= 0 && pesLen > 0) {
+                if (pesPid == vPid) onVideo(pes, pesLen);
+                else if (pesPid == aPid) onAudio(pes, pesLen);
+            }
+            pesLen = 0;
+        }
+
+        void onVideo(byte[] d, int len) {
+            byte[] csd = findCsd(d, len);
+            if (csd != null) lastCsd = csd;
+            if (vW == 0) {
+                int[] wh = spsSize(d, len);
+                if (wh != null) {
+                    vW = wh[0];
+                    vH = wh[1];
+                    Log.i(TAG, "SPS 尺寸 " + vW + "x" + vH);
+                }
+            }
+            if (vW <= 0 || vW > 4096 || vH > 4096) return;
+            boolean key = isKey(d, len);
+            if (!haveKey) {
+                // 半路接入的流从 P 帧开始解，参考帧缺失 → 出来就是黑块/残影。
+                // 必须等到第一个 IDR 才真正开始解，否则只会闪。
+                if (!key) {
+                    skipped++;
+                    if (skipped > 90) {      // 兜底：3 秒还没 IDR 就别再等了
+                        haveKey = true;
+                        Log.w(TAG, "3 秒无关键帧，强行开始解码");
+                    } else return;
+                }
+                haveKey = true;
+                if (demuxDec != null) { demuxDec.release(); demuxDec = null; }
+                Log.i(TAG, "等到关键帧，开始解码（跳过早前 " + skipped + " 帧）");
+            }
+            if (demuxDec == null) {
+                demuxDec = new Decoder(vW, vH);
+                if (lastCsd != null) demuxDec.setCsd(lastCsd);
+            }
+            demuxDec.push(d, len, frames * 33333L, key);
+            frames++;
+            applyScale(vW, vH);
+            statBytes += len;
+            statFrames++;
+            stats(demuxDec, vW, vH);
+        }
+
+        void stats(Decoder dc, int w, int h) {
+            long now = System.currentTimeMillis();
+            if (now - statT0 < 500) return;
+            double sec = (now - statT0) / 1000.0;
+            final double mbps = (statBytes * 8.0 / 1e6) / sec;
+            final double f = statFrames / sec;
+            final String cn = (dc != null) ? dc.codecName() : "?";
+            final int q = (dc != null) ? dc.queued : 0;
+            final String ip = sock.getInetAddress().getHostAddress();
+            final int fw = w, fh = h;
+            String note = String.format(Locale.US, "\n解码 %d  上屏 %d  黑帧 %d  间隔 %dms  等IDR %d",
+                    fFrames, fDraws, fBlacks, fGap, skipped);
+            if (audio != null && audio.audioErr != null)
+                note = note + "\n音频: " + audio.audioErr;
+            fFrames = 0; fDraws = 0; fBlacks = 0; fGap = 0;
+            if (dc != null && dc.codec == null)
+                note = "\n解码未建: " + (dc.err != null ? dc.err
+                        : ("csd=" + (dc.csd == null ? 0 : dc.csd.length) + "B"));
+            setOverlay(String.format(Locale.US,
+                    "LanCast 接收端（TS）\n来自 %s\n%d×%d  解码 %s\n%.0f fps  %.1f Mbps  队列 %d%s",
+                    ip, fw, fh, cn, f, mbps, q, note));
+            statT0 = now;
+            statBytes = 0;
+            statFrames = 0;
+        }
+
+        void onAudio(byte[] d, int len) {
+            int i = 0;
+            while (i + 7 <= len) {
+                if ((d[i] & 0xff) != 0xff || (d[i + 1] & 0xf0) != 0xf0) { i++; continue; }
+                int fl = ((d[i + 3] & 0x03) << 11) | ((d[i + 4] & 0xff) << 3)
+                        | ((d[i + 5] & 0xe0) >> 5);
+                if (fl < 7 || i + fl > len) break;
+                if (audio == null) audio = new AudioPlayer();
+                if (audio.q.size() > 24) { i += fl; continue; }
+                audio.push(java.util.Arrays.copyOfRange(d, i, i + fl));
+                i += fl;
+            }
+        }
+
+        /** 扫完整个 PES 里的所有 NAL：IDR 帧前面通常跟着 SPS/PPS/SEI，
+         *  只看第一个 NAL 会永远判成非关键帧（那就是"一直连不上/一直等"的原因） */
+        boolean isKey(byte[] d, int len) {
+            for (int i = 0; i + 4 < len; i++) {
+                if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1) {
+                    if ((d[i + 3] & 0x1f) == 5) return true;
+                    i += 3;
+                }
+            }
+            return false;
+        }
+
+        /** 从 SPS 里算真实宽高（含裁剪，按 chroma 与 frame_mbs_only 还原） */
+        int[] spsSize(byte[] d, int len) {
+            int start = -1, end = len;
+            for (int i = 0; i + 4 < len; i++) {
+                if (d[i] == 0 && d[i + 1] == 0 && d[i + 2] == 1 && (d[i + 3] & 0x1f) == 7) {
+                    start = i + 4;
+                    for (int k = start; k + 3 < len; k++) {
+                        if (d[k] == 0 && d[k + 1] == 0 && d[k + 2] == 1) { end = k; break; }
+                        if (d[k] == 0 && d[k + 1] == 0 && d[k + 2] == 0 && k + 3 < len
+                                && d[k + 3] == 1) { end = k; break; }
+                    }
+                    break;
+                }
+            }
+            if (start < 0 || end <= start) return null;
+
+            byte[] r = new byte[end - start];
+            int n = 0, zeros = 0;
+            for (int k = start; k < end; k++) {
+                byte b = d[k];
+                if (zeros >= 2 && b == 3) { zeros = 0; continue; }
+                r[n++] = b;
+                zeros = (b == 0) ? zeros + 1 : 0;
+            }
+            if (n < 8) return null;
+            Bits br = new Bits(r);
+            int prof = br.bits(8);
+            br.bits(8);
+            br.bits(8);
+            br.ue();
+            int chroma = 1;
+            if (prof == 100 || prof == 110 || prof == 122 || prof == 244 || prof == 44
+                    || prof == 83 || prof == 86 || prof == 118 || prof == 128 || prof == 138
+                    || prof == 139 || prof == 134 || prof == 135) {
+                chroma = br.ue();
+                if (chroma == 3) br.bits(1);
+                br.ue();
+                br.ue();
+                br.bits(1);
+                if (br.bits(1) == 1) {
+                    int cnt = (chroma != 3) ? 8 : 12;
+                    for (int k = 0; k < cnt; k++) {
+                        if (br.bits(1) == 1) {
+                            int size = (k < 6) ? 16 : 64;
+                            int last = 8, next = 8;
+                            for (int j = 0; j < size; j++) {
+                                if (next != 0) next = (last + br.se() + 256) % 256;
+                                last = (next == 0) ? last : next;
+                            }
+                        }
                     }
                 }
             }
-        }, "read");
-        readThread.start();
+            br.ue();
+            int poc = br.ue();
+            if (poc == 0) {
+                br.ue();
+            } else if (poc == 1) {
+                br.bits(1);
+                br.se();
+                br.se();
+                int c = br.ue();
+                for (int k = 0; k < c && k < 256; k++) br.se();
+            }
+            br.ue();
+            br.bits(1);
+            int wmb = br.ue() + 1;
+            int hmu = br.ue() + 1;
+            int fmof = br.bits(1);
+            int height = hmu * 16 * (2 - fmof);
+            if (fmof == 0) br.bits(1);   // mb_adaptive_frame_field_flag
+            br.bits(1);                  // direct_8x8_inference_flag
+            int cl = 0, cr = 0, ct = 0, cb = 0;
+            if (br.bits(1) == 1) {
+                cl = br.ue(); cr = br.ue(); ct = br.ue(); cb = br.ue();
+            }
+            int subW = (chroma == 1 || chroma == 2) ? 2 : 1;
+            int subH = (chroma == 1) ? 2 : 1;
+            int width = wmb * 16 - (cl + cr) * subW;
+            height -= (ct + cb) * subH * (2 - fmof);
+            if (width < 16 || height < 16 || width > 4096 || height > 4096) {
+                Log.w(TAG, "SPS 尺寸不合理 " + width + "x" + height);
+                return null;
+            }
+            return new int[]{width, height};
+        }
+    }
+
+    /** 最小 Exp-Golomb 读取器（SPS 解析用） */
+    static class Bits {
+        final byte[] d;
+        int pos;
+        Bits(byte[] a) { d = a; }
+        int bit() {
+            if ((pos >> 3) >= d.length) return 0;
+            int v = (d[pos >> 3] >> (7 - (pos & 7))) & 1;
+            pos++;
+            return v;
+        }
+        int bits(int n) {
+            int v = 0;
+            for (int i = 0; i < n; i++) v = (v << 1) | bit();
+            return v;
+        }
+        int ue() {
+            int z = 0;
+            while (z < 31 && bit() == 0) z++;
+            if (z == 0) return 0;
+            int v = 0;
+            for (int i = 0; i < z; i++) v = (v << 1) | bit();
+            return (1 << z) - 1 + v;
+        }
+        int se() {
+            int v = ue();
+            return ((v & 1) == 0) ? -(v >> 1) : ((v + 1) >> 1);
+        }
     }
 
     static byte[] copyOf(byte[] src, int n) {
@@ -427,69 +845,224 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
             else if (t == 8 && s1 >= 0) { s2 = i; break; }
         }
         if (s1 < 0 || s2 < 0) return null;
-        int n = s2 - s1;
+        if (s1 > 0 && buf[s1 - 1] == 0) s1--; // 补齐成 4 字节起始码 00 00 00 01
+        // 从 SPS 起始码一路取到 PPS 之后的下一个 NAL 起始码，csd-0 必须是 SPS+PPS
+        int s3 = len;
+        for (int i = s2 + 5; i + 3 < len; i++) {
+            boolean sc = (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1)
+                    || (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1);
+            if (!sc) continue;
+            int q = (buf[i + 2] == 1) ? i + 3 : i + 4;
+            int nt = (q < len) ? (buf[q] & 0x1f) : 0;
+            if (nt >= 1 && nt <= 12) { s3 = i; break; }
+        }
+        int n = s3 - s1;
         byte[] d = new byte[n];
         System.arraycopy(buf, s1, d, 0, n);
         return d;
+    }
+
+    // ---------------------------------------------------------- 位图上屏
+
+    byte[] pxY, pxU, pxV;
+    int[][] argbs;              // 采集线程轮转，3 份
+    int argbIdx;
+    volatile int fFrames, fDraws, fBlacks, fGap;
+    volatile long fLastMs;
+    final java.util.concurrent.atomic.AtomicBoolean posting =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    FrameView frameView;
+
+    /** Image(YUV420) -> ARGB -> (UI 线程)Bitmap -> FrameView。
+     *  采集线程只算像素；setPixels 与 draw 全部放 UI 线程，用 3 张位图轮转，彻底断掉跨线程写同一张图 */
+    void onFrame(Image img) {
+        int w = img.getWidth(), h = img.getHeight();
+        if (w <= 0 || h <= 0) return;
+        Image.Plane[] ps = img.getPlanes();
+        if (ps == null || ps.length < 3) return;
+
+        ByteBuffer yb = ps[0].getBuffer(), ub = ps[1].getBuffer(), vb = ps[2].getBuffer();
+        int ys = ps[0].getRowStride(), yp = ps[0].getPixelStride();
+        int us = ps[1].getRowStride(), up = ps[1].getPixelStride();
+        int vs = ps[2].getRowStride(), vp = ps[2].getPixelStride();
+
+        int yLen = ys * h + 32;
+        int uLen = us * ((h + 1) / 2) + 32;
+        if (pxY == null || pxY.length < yLen) {
+            pxY = new byte[yLen];
+            pxU = new byte[uLen];
+            pxV = new byte[uLen];
+        }
+        yb.get(pxY, 0, Math.min(pxY.length, yb.remaining()));
+        ub.get(pxU, 0, Math.min(pxU.length, ub.remaining()));
+        vb.get(pxV, 0, Math.min(pxV.length, vb.remaining()));
+
+        if (argbs == null || argbs[0].length < w * h) {
+            argbs = new int[3][];
+            for (int k = 0; k < 3; k++) argbs[k] = new int[w * h];
+            argbIdx = 0;
+        }
+        int[] a = argbs[argbIdx];
+        argbIdx = (argbIdx + 1) % 3;
+
+        long sumY = 0;
+        int q = 0;
+        for (int j = 0; j < h; j++) {
+            int yr = j * ys, ur = (j >> 1) * us, vr = (j >> 1) * vs;
+            for (int i = 0; i < w; i++) {
+                int yv = (pxY[yr + i * yp] & 0xff) - 16;
+                if (yv < 0) yv = 0;
+                sumY += yv;
+                int uu = (pxU[ur + (i >> 1) * up] & 0xff) - 128;
+                int vv = (pxV[vr + (i >> 1) * vp] & 0xff) - 128;
+                int r = (yv * 298 + vv * 409 + 128) >> 8;
+                int g = (yv * 298 - uu * 100 - vv * 208 + 128) >> 8;
+                int b = (yv * 298 + uu * 516 + 128) >> 8;
+                if (r < 0) r = 0; else if (r > 255) r = 255;
+                if (g < 0) g = 0; else if (g > 255) g = 255;
+                if (b < 0) b = 0; else if (b > 255) b = 255;
+                a[q++] = 0xff000000 | (r << 16) | (g << 8) | b;
+            }
+        }
+
+        long now = System.currentTimeMillis();
+        if (fLastMs != 0) fGap = (int) (now - fLastMs);
+        fLastMs = now;
+        fFrames++;
+        if (sumY / (w * (long) h) < 20) fBlacks++;   // 整帧亮度极低 = 黑帧
+
+        if (frameView == null) return;
+        if (!posting.compareAndSet(false, true)) return; // 上一帧还在上屏，丢掉这帧
+        final int[] fa = a; final int fw = w, fh = h;
+        frameView.post(new Runnable() {
+            public void run() {
+                try { frameView.commit(fa, fw, fh); }
+                catch (Throwable e) { android.util.Log.e(TAG, "commit: " + e); }
+                finally { posting.set(false); }
+            }
+        });
+    }
+
+    class FrameView extends View {
+        Bitmap[] bufs = new Bitmap[3];
+        int bi;
+        Bitmap bmp;
+        final RectF dst = new RectF();
+        FrameView(Context c) { super(c); setBackgroundColor(0xFF000000); }
+
+        /** 只在 UI 线程调用：写这张、显那张，写和画永远不撞同一块内存 */
+        void commit(int[] argb, int w, int h) {
+            Bitmap t = bufs[bi];
+            if (t == null || t.getWidth() != w || t.getHeight() != h) {
+                t = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                bufs[bi] = t;
+            }
+            t.setPixels(argb, 0, w, 0, 0, w, h);
+            bi = (bi + 1) % 3;
+            bmp = t;
+            invalidate();
+        }
+
+        protected void onDraw(Canvas c) {
+            if (bmp == null) return;
+            fDraws++;
+            float k = Math.min(getWidth() / (float) bmp.getWidth(),
+                               getHeight() / (float) bmp.getHeight());
+            float dw = bmp.getWidth() * k, dh = bmp.getHeight() * k;
+            float dx = (getWidth() - dw) / 2f, dy = (getHeight() - dh) / 2f;
+            dst.set(dx, dy, dx + dw, dy + dh);
+            c.drawBitmap(bmp, null, dst, null);
+        }
     }
 
     // ---------------------------------------------------------- 解码
 
     class Decoder {
         MediaCodec codec;
-        Surface surface;
-        Surface used;
         int w, h;
         byte[] csd;
+        volatile byte[] pendingCsd;
+        long nextTry;
         long ptsUs;
         volatile int queued;
         String name = "?";
+        volatile String err;
 
-        Decoder(Surface s, int w, int h) {
-            this.surface = s; this.w = w; this.h = h;
-        }
+        Decoder(int w, int h) { this.w = w; this.h = h; }
 
         void setCsd(byte[] c) {
             csd = c;
             configureIfReady();
         }
 
+        /** 这台机的解码器只要给 Surface 就抛无消息 IAE，所以干脆不用 Surface：
+         *  configure 传 null，解码结果从 getOutputImage 拿，自己转 ARGB 上屏。 */
         synchronized void configureIfReady() {
-            if (csd == null || surface == null) return;
-            if (codec != null && used == surface) return;
-            if (codec != null) { try { codec.stop(); codec.release(); } catch (Exception ignored) {} codec = null; }
+            if (System.currentTimeMillis() < nextTry) return;
+            if (codec != null) return;
+            if (csd == null) { err = "csd 为空"; return; }
+            StringBuilder why = new StringBuilder();
             try {
-                MediaFormat fmt = MediaFormat.createVideoFormat("video/avc", w, h);
-                fmt.setByteBuffer("csd-0", ByteBuffer.wrap(csd));
-                fmt.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
+                MediaFormat f = MediaFormat.createVideoFormat("video/avc", w, h);
+                f.setByteBuffer("csd-0", ByteBuffer.wrap(csd));
                 codec = MediaCodec.createDecoderByType("video/avc");
-                codec.configure(fmt, surface, null, 0);
+                codec.configure(f, null, null, 0);
                 codec.start();
-                used = surface;
+                pendingCsd = null;
                 name = codec.getName();
-                Log.i(TAG, "decoder " + name + " " + w + "x" + h);
-            } catch (Exception e) {
-                Log.e(TAG, "configure: " + e);
-                try { if (codec != null) codec.release(); } catch (Exception ignored) {}
+                err = null;
+                Log.i(TAG, "decoder(BB,csd-0) " + name + " " + w + "x" + h);
+                return;
+            } catch (Throwable e) {
+                why.append("BB+csd-0:").append(e.getClass().getSimpleName());
+                try { if (codec != null) codec.release(); } catch (Throwable ignored) {}
                 codec = null;
             }
+            try {
+                MediaFormat f = MediaFormat.createVideoFormat("video/avc", w, h);
+                codec = MediaCodec.createDecoderByType("video/avc");
+                codec.configure(f, null, null, 0);
+                codec.start();
+                pendingCsd = csd;
+                name = codec.getName();
+                err = null;
+                Log.i(TAG, "decoder(BB,注入csd) " + name + " " + w + "x" + h);
+                return;
+            } catch (Throwable e) {
+                why.append("  BB+注入:").append(e.getClass().getSimpleName());
+                try { if (codec != null) codec.release(); } catch (Throwable ignored) {}
+                codec = null;
+            }
+            err = why.toString().trim();
+            nextTry = System.currentTimeMillis() + 3000;
+            Log.e(TAG, "解码器建不起来: " + err);
         }
 
-        String codecName() { return name; }
+        String codecName() { return (codec != null) ? name : "?"; }
 
         synchronized void push(byte[] data, int len, long pts, boolean key) {
-            if (codec != null && used != surface) configureIfReady();
             if (codec == null) {
                 if (csd == null && key) {
                     byte[] c = findCsd(data, len);
                     if (c != null) { csd = c; configureIfReady(); }
                 }
-                return;
+                if (codec == null) return;
             }
             try {
-                // 先吐输出，避免输出缓冲堵住
                 drain();
-
+                if (pendingCsd != null) {
+                    int ci = codec.dequeueInputBuffer(1500);
+                    if (ci >= 0) {
+                        ByteBuffer cb = codec.getInputBuffer(ci);
+                        if (cb != null) {
+                            cb.clear();
+                            cb.put(pendingCsd, 0, pendingCsd.length);
+                            codec.queueInputBuffer(ci, 0, pendingCsd.length, 0,
+                                    MediaCodec.BUFFER_FLAG_CODEC_CONFIG);
+                            pendingCsd = null;
+                        }
+                    }
+                }
                 int idx = codec.dequeueInputBuffer(0);
                 if (idx >= 0) {
                     ByteBuffer in = codec.getInputBuffer(idx);
@@ -504,7 +1077,7 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                     }
                 }
                 // idx<0 表示输入队列满：直接丢这一帧，绝不憋队列
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 Log.e(TAG, "push: " + e);
             }
         }
@@ -515,7 +1088,18 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
             while (true) {
                 int oi = codec.dequeueOutputBuffer(info, 0);
                 if (oi >= 0) {
-                    codec.releaseOutputBuffer(oi, info.size != 0);
+                    if (info.size != 0) {
+                        Image img = null;
+                        try {
+                            img = codec.getOutputImage(oi);
+                            if (img != null) onFrame(img);
+                        } catch (Throwable e) {
+                            Log.e(TAG, "out image: " + e);
+                        } finally {
+                            try { if (img != null) img.close(); } catch (Throwable ignored) {}
+                        }
+                    }
+                    codec.releaseOutputBuffer(oi, false);
                     if (queued > 0) queued--;
                 } else if (oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     Log.i(TAG, "out fmt " + codec.getOutputFormat());
@@ -526,11 +1110,10 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
         }
 
         void release() {
-            try { if (codec != null) { codec.stop(); codec.release(); } } catch (Exception ignored) {}
+            try { if (codec != null) { codec.stop(); codec.release(); } } catch (Throwable ignored) {}
             codec = null;
         }
     }
-
 
     // ---------------------------------------------------------- 音频
 
@@ -541,11 +1124,16 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
         byte[] asc;
         boolean rawMode;
         int sr = 48000, ch = 2;
-        final LinkedBlockingQueue<byte[]> q = new LinkedBlockingQueue<>(40);
+        final LinkedBlockingQueue<byte[]> q = new LinkedBlockingQueue<>(200);
         Thread th;
         volatile boolean run = true;
         volatile long frames;
         boolean delayDone;
+        boolean primed;
+        long primedBytes;
+        volatile long aFrames, aBytes;
+        volatile int aRms;
+        volatile String audioErr;
 
         AudioPlayer() {
             th = new Thread(new Runnable() {
@@ -559,6 +1147,18 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
             rawMode = true;
             parseAsc(a);
             configure();
+        }
+
+        /** 没有 ASC 时按 AAC-LC 自造 2 字节 AudioSpecificConfig */
+        byte[] buildAsc(int rate, int chans) {
+            int[] idx = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+                    16000, 12000, 11025, 8000, 7350};
+            int sf = 3;
+            for (int i = 0; i < idx.length; i++) if (idx[i] == rate) { sf = i; break; }
+            int c = Math.max(1, Math.min(6, chans));
+            int b0 = (2 << 3) | ((sf >> 1) & 0x07);
+            int b1 = ((sf & 1) << 7) | ((c & 0x0f) << 3);
+            return new byte[]{(byte) b0, (byte) b1};
         }
 
         void parseAsc(byte[] a) {
@@ -590,7 +1190,10 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
             if (codec != null) return;
             try {
                 MediaFormat fmt = MediaFormat.createAudioFormat("audio/mp4a-latm", sr, ch);
-                if (rawMode && asc != null) fmt.setByteBuffer("csd-0", ByteBuffer.wrap(asc));
+                byte[] use = asc;
+                if (use == null) use = buildAsc(sr, ch);
+                rawMode = true;
+                fmt.setByteBuffer("csd-0", ByteBuffer.wrap(use));
                 if (Build.VERSION.SDK_INT >= 23) {
                     fmt.setInteger(MediaFormat.KEY_PRIORITY, 0);
                 }
@@ -605,10 +1208,13 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                 track = new AudioTrack(AudioManager.STREAM_MUSIC, sr,
                         ch == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO,
                         AudioFormat.ENCODING_PCM_16BIT, buf, AudioTrack.MODE_STREAM);
-                track.play();
+                primed = false; primedBytes = 0;
+                try { track.play(); } catch (Throwable ignored) {}
+                primed = true;
                 Log.i(TAG, "audio " + sr + "Hz " + ch + "ch raw=" + rawMode);
-            } catch (Exception e) {
+            } catch (Throwable e) {
                 Log.e(TAG, "audio cfg: " + e);
+                audioErr = e.getClass().getSimpleName() + ": " + e.getMessage();
                 try { if (codec != null) codec.release(); } catch (Exception ignored) {}
                 codec = null;
                 try { if (track != null) track.release(); } catch (Exception ignored) {}
@@ -621,10 +1227,15 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
         }
 
         void loop() {
+            try { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO); } catch (Throwable ignored) {}
             MediaCodec.BufferInfo bi = new MediaCodec.BufferInfo();
+            byte[] pending = null;
             while (run) {
-                byte[] f = null;
-                try { f = q.poll(20, java.util.concurrent.TimeUnit.MILLISECONDS); } catch (Exception ignored) {}
+                byte[] f = pending;
+                pending = null;
+                if (f == null) {
+                    try { f = q.poll(10, java.util.concurrent.TimeUnit.MILLISECONDS); } catch (Exception ignored) {}
+                }
                 if (f == null) {
                     if (codec != null) drain(bi);
                     continue;
@@ -635,7 +1246,8 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                     if (codec == null) continue;
                 }
                 try {
-                    int idx = codec.dequeueInputBuffer(5 * 1000);
+                    pending = f;
+                    int idx = codec.dequeueInputBuffer(20 * 1000);
                     if (idx >= 0) {
                         ByteBuffer in = codec.getInputBuffer(idx);
                         if (in != null && f.length <= in.capacity()) {
@@ -643,6 +1255,7 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                             in.put(f, 0, f.length);
                             codec.queueInputBuffer(idx, 0, f.length, frames * 1000L, 0);
                             frames++;
+                            pending = null;
                         } else {
                             codec.queueInputBuffer(idx, 0, 0, frames * 1000L, 0);
                         }
@@ -650,6 +1263,7 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                     drain(bi);
                 } catch (Exception e) {
                     Log.e(TAG, "audio push: " + e);
+                    pending = null;
                 }
             }
         }
@@ -665,6 +1279,7 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                             out.position(bi.offset);
                             out.get(pcm, 0, bi.size);
                             if (track != null) {
+                                int wrote = pcm.length;
                                 if (!delayDone) {
                                     delayDone = true;
                                     int dms = (sp != null) ? sp.getInt("adelay", 0) : 0;
@@ -681,6 +1296,19 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                                     }
                                 } else {
                                     track.write(pcm, 0, pcm.length);
+                                }
+                                primedBytes += wrote;
+                                aFrames++;
+                                aBytes += wrote;
+                                int sum = 0, cnt = 0;
+                                for (int i = 0; i + 1 < pcm.length; i += 8) {
+                                    short v = (short) ((pcm[i] & 0xff) | (pcm[i + 1] << 8));
+                                    sum += (int) v * v; cnt++;
+                                }
+                                if (cnt > 0) aRms = (int) Math.sqrt((double) sum / cnt);
+                                if (!primed && primedBytes >= (long) sr * ch * 2 / 8) {
+                                    primed = true;
+                                    try { track.play(); } catch (Throwable ignored) {}
                                 }
                             }
                         }
@@ -715,7 +1343,7 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                     byte[] c = decoder.csd;
                     int w = decoder.w, h = decoder.h;
                     decoder.release();
-                    decoder = new Decoder(surface, w, h);
+                    decoder = new Decoder(w, h);
                     if (c != null) decoder.setCsd(c);
                 }
                 setOverlay("LanCast 接收端\nGL 就绪 · 端口 " + port + "\n本机 " + localIp());
@@ -775,12 +1403,12 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
     public String infoText() {
         String res = (decoder != null) ? (decoder.w + "×" + decoder.h) : "无信号";
         return "本机 " + localIp() + ":" + port + "\n接收端口 " + port + " · 遥控 15996\n画面 " + res
-                + "\n版本 1.1.0";
+                + "\n版本 1.3.2 · 支持 MPEG-TS";
     }
 
     String remoteInfo() {
         String name = sp.getString("name", Build.MODEL);
-        return "REMOTE_OK|" + name + "|" + localIp() + "|" + port + "|1.1.0";
+        return "REMOTE_OK|" + name + "|" + localIp() + "|" + port + "|1.3.2";
     }
 
     /** 遥控指令入口；返回 true 表示认这条指令 */
