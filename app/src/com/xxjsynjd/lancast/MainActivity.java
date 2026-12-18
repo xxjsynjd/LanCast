@@ -76,6 +76,9 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
     PowerManager.WakeLock wake;
     Handler ui = new Handler(Looper.getMainLooper());
     long statT0, statBytes, statFrames;
+    // 诊断：断开时把收到的 TS 包、解析到的 PMT 编码信息一并显示，便于判断是「没数据」还是「数据不认识」
+    long diagTsPkts;
+    String diagCodec = "";
     volatile String lastErr;
 
     @Override
@@ -108,6 +111,7 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
         root.addView(banner, blp);
         frameView = new FrameView(this);
         frameView.setFx(brightness() / 100f, contrast() / 100f);
+        startRenderLoop();   // 固定节奏上屏：解码快慢不再直接反映成画面抖动
         root.addView(frameView, 0, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         surfaceView.setVisibility(View.GONE);
@@ -375,11 +379,15 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
     }
 
     void startRead(final Socket s) {
+        final String peerIp = (s.getInetAddress() == null ? "?" : s.getInetAddress().getHostAddress());
+        // 一连上就先给个反馈：以前只在断开时写 overlay，看着就像「画面卡住不动」
+        setOverlay("LanCast 接收端\n已连接 " + peerIp + "，等待数据…");
         if (readThread != null) {
             try { readThread.interrupt(); } catch (Exception ignored) {}
         }
         readThread = new Thread(new Runnable() {
             public void run() {
+                diagTsPkts = 0; diagCodec = ""; statBytes = 0; statFrames = 0;
                 try {
                     java.io.PushbackInputStream pin =
                             new java.io.PushbackInputStream(s.getInputStream(), 4);
@@ -409,12 +417,40 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                         notifyGuard(0, "");
                         setOverlay("LanCast 接收端\n连接已断开，等待重连 · 端口 " + port
                                 + "\n断开原因 " + (lastErr == null ? "对端关闭" : lastErr)
-                                + "\n本机 " + localIp());
+                                + "\n本机 " + localIp()
+                                + "\n已收 " + statFrames + " 帧 / " + (statBytes / 1024) + " KB"
+                                + " · TS包 " + diagTsPkts
+                                + (diagCodec.length() > 0 ? " · " + diagCodec : " · 未解析到 PMT"));
                     }
                 }
             }
         }, "read");
         readThread.start();
+
+        // 看门狗：连接在、但对端一个字节不发时（OBS 暂停渲染 / 插件空转），
+        // 3 秒后直接把原因写到屏幕上，不再让界面停在旧的「连接已断开」字样。
+        new Thread(new Runnable() {
+            public void run() {
+                long last = -1;
+                int idle = 0;
+                while (running && client == s) {
+                    try { Thread.sleep(1000); } catch (Exception e) { return; }
+                    long now = statBytes + diagTsPkts;
+                    if (now == last) {
+                        idle++;
+                    } else {
+                        if (idle > 0) setOverlay("");
+                        idle = 0;
+                        last = now;
+                    }
+                    if (idle == 3)
+                        setOverlay("LanCast 接收端\n已连接 " + peerIp + "，但对端 3 秒没发数据"
+                                + "\n已收 " + statFrames + " 帧 / " + (statBytes / 1024) + " KB"
+                                + " · TS包 " + diagTsPkts
+                                + (diagCodec.length() > 0 ? " · " + diagCodec : ""));
+                }
+            }
+        }, "watch").start();
     }
 
     /** 老通路：LanCast 私有 32 字节头 + Annex-B */
@@ -541,6 +577,7 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
             try {
                 while (running && client == sock) {
                     if (!readPacket()) break;
+                    diagTsPkts++;
                     handle();
                 }
             } catch (Throwable e) {
@@ -650,6 +687,9 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                 }
                 i += 5 + esLen;
             }
+            if (vPid > 0 || aPid > 0)
+                diagCodec = "视频 " + (vPid > 0 ? "H.264@" + vPid : "无")
+                        + " 音频 " + (aPid > 0 ? "AAC@" + aPid : "无");
         }
 
         void flushPes() {
@@ -691,7 +731,7 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                 demuxDec = new Decoder(vW, vH);
                 if (lastCsd != null) demuxDec.setCsd(lastCsd);
             }
-            demuxDec.push(d, len, frames * 33333L, key);
+            demuxDec.push(d, len, frames * 33L, key);	// 毫秒
             frames++;
             applyScale(vW, vH);
             statBytes += len;
@@ -976,15 +1016,48 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
         if (sumY / (w * (long) h) < 20) fBlacks++;   // 整帧亮度极低 = 黑帧
 
         if (frameView == null) return;
-        if (!posting.compareAndSet(false, true)) return; // 上一帧还在上屏，丢掉这帧
-        final int[] fa = a; final int fw = w, fh = h;
-        frameView.post(new Runnable() {
+        // 不再「解码出来就立刻丢给 UI」：写进双缓冲，由固定节奏的渲染线程取最新一帧上屏。
+        // 这样帧到达抖动（发送端编码忽快忽慢）不会直接变成肉眼可见的卡顿。
+        int wr = 1 - dispWr;
+        if (dispBufs[wr] == null || dispBufs[wr].length != w * h)
+            dispBufs[wr] = new int[w * h];
+        System.arraycopy(a, 0, dispBufs[wr], 0, w * h);
+        dispWr = wr;
+        dispW = w;
+        dispH = h;
+        dispReady = true;
+    }
+
+    // ---------------------------------------------------------- 上屏
+
+    int[][] dispBufs = new int[3][];
+    volatile int dispWr, dispW, dispH;
+    volatile boolean dispReady;
+    Thread dispThread;
+
+    void startRenderLoop() {
+        if (dispThread != null) return;
+        dispThread = new Thread(new Runnable() {
             public void run() {
-                try { frameView.commit(fa, fw, fh); }
-                catch (Throwable e) { android.util.Log.e(TAG, "commit: " + e); }
-                finally { posting.set(false); }
+                while (running) {
+                    try { Thread.sleep(16); } catch (Exception e) { return; }
+                    if (!dispReady || frameView == null) continue;
+                    final int[] buf = dispBufs[dispWr];
+                    final int bw = dispW, bh = dispH;
+                    if (buf == null) continue;
+                    if (!posting.compareAndSet(false, true)) continue;
+                    dispReady = false;
+                    frameView.post(new Runnable() {
+                        public void run() {
+                            try { frameView.commit(buf, bw, bh); }
+                            catch (Throwable e) { android.util.Log.e(TAG, "commit: " + e); }
+                            finally { posting.set(false); }
+                        }
+                    });
+                }
             }
-        });
+        }, "disp");
+        dispThread.start();
     }
 
     class FrameView extends View {
@@ -1131,7 +1204,7 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                         in.clear();
                         in.put(data, 0, len);
                         ptsUs += 1; // 忽略墙钟抖动，按序解码
-                        codec.queueInputBuffer(idx, 0, len, pts, 0);
+                        codec.queueInputBuffer(idx, 0, len, pts * 1000L, 0);	// pts 是毫秒，MediaCodec 收微秒
                         queued++;
                     } else {
                         codec.queueInputBuffer(idx, 0, 0, pts, 0);
@@ -1144,6 +1217,8 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
         }
 
         MediaCodec.BufferInfo info = new MediaCodec.BufferInfo();
+        long vBaseWall = -1, vBasePts = -1, lastDrawAt = 0;
+        int vDropped;
 
         void drain() {
             while (true) {
@@ -1265,7 +1340,10 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
                 int min = AudioTrack.getMinBufferSize(sr,
                         ch == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO,
                         AudioFormat.ENCODING_PCM_16BIT);
-                int buf = Math.max(min * 4, 512 * 1024);
+                // 缓冲别贪大：512KB≈2.7 秒，声音会明显落后画面。这里压到 ~100ms 量级，
+                // 依靠 write 阻塞做流控，延迟小、也不会囤出「声音追不上」。
+                int buf = Math.max(min * 2, 32 * 1024);
+                if (buf > 128 * 1024) buf = 128 * 1024;
                 track = new AudioTrack(AudioManager.STREAM_MUSIC, sr,
                         ch == 1 ? AudioFormat.CHANNEL_OUT_MONO : AudioFormat.CHANNEL_OUT_STEREO,
                         AudioFormat.ENCODING_PCM_16BIT, buf, AudioTrack.MODE_STREAM);
