@@ -2,7 +2,7 @@
 
 > 作者：**沈诗淳**(GitHub [`xxjsynjd`](https://github.com/xxjsynjd))· 全网 ID「信息技术疑难解答」· 2006 年生 · 江苏商贸职业学院
 
-把 OBS 的**节目画面 + 混音**，不经过任何监听端口，直接从输出内存走局域网送到另一块屏上(安卓平板/手机、大屏一体机)。
+把 OBS 的**节目画面+混音**，不经过任何监听端口，直接从输出内存走局域网送到另一块屏上(安卓平板/手机、大屏一体机)。
 Windows/Linux/Termux 上的 OBS 都只做**发送端**，安卓 APP 只做**接收端**。
 
 
@@ -10,7 +10,7 @@ Windows/Linux/Termux 上的 OBS 都只做**发送端**，安卓 APP 只做**接�
 
 没有物理线，但把电视/显示器切到 HDMI 输入的那一下搬了过来：
 
-- 接收端连上、收到节目流时，左上角弹出一次输入源信息框——HDMI 图标 + 设备名/分辨率/画面时钟
+- 接收端连上、收到节目流时，左上角弹出一次输入源信息框——HDMI 图标+设备名/分辨率/画面时钟
 - 4 秒左右自己淡出，画面还给节目，不是常驻 OSD
 - 只有设置里打开 Debug 调试字幕，才改成常驻并追加一行链路统计(fps/码率/队列/音频帧与音量)
 
@@ -39,11 +39,11 @@ LanCast/
 ## 数据流
 
 ```
-OBS 编码器(H.264) ──► lan-cast 输出插件 ──► 8槽环形缓冲 + 命名共享内存镜像(LanCastFrame, 1MB)
+OBS 编码器(H.264) ──► lan-cast 输出插件 ──► 8槽环形缓冲+命名共享内存镜像(LanCastFrame, 1MB)
                                               │
                                               └──► worker 线程 ──► TCP 15999(单连接、纯客户端、不监听)
                                                                     │
-                                                         安卓 APP(SurfaceView + MediaCodec 硬解)
+                                                         安卓 APP(SurfaceView+MediaCodec 硬解)
 ```
 
 - 音频同链路：AAC 帧与视频帧共用一个环形缓冲、一个 worker，不需要额外 socket 锁。
@@ -51,7 +51,7 @@ OBS 编码器(H.264) ──► lan-cast 输出插件 ──► 8槽环形缓冲 
 - 帧在发出前只是一次`memcpy`进环形缓冲，同时镜像到命名共享内存，别的进程可以直接读最新帧。
 - 链路束窄时插件按队列深度自动降级：原始帧模式 → H.264 模式(当前实现以 H.264 为主，裸帧模式留接口)。
 
-## 协议(小端，32 字节头 + payload)
+## 协议(小端，32 字节头+payload)
 
 | 偏移 | 字段 | 说明 |
 |---|---|---|
@@ -121,7 +121,7 @@ cd LanCast && ./build.sh
 ## 已知限制
 
 - aarch64(Termux OBS)版需在设备上用 Termux 的 clang 编(bionic ABI)，交叉编 glibc 的 .so 加载不了。
-- 裸原始帧模式尚未在 APP 端上屏(需 NDK + GL)，当前走 H.264。
+- 裸原始帧模式尚未在 APP 端上屏(需 NDK+GL)，当前走 H.264。
 - 暂不支持多路同时显示：新连接顶掉旧连接。
 
 ## Windows 守护(winguard.exe)
@@ -148,7 +148,7 @@ NSISDIR=... makensis -INPUTCHARSET UTF8 -DOUTFILE=dist/lancast-guard-win64-setup
 
 ## Linux 守护(lancast-guard)
 
-与 Windows 版同职责，运行时用 systemd + polkit：
+与 Windows 版同职责，运行时用 systemd+polkit：
 
 - **systemd 服务**：`--install`写`/etc/systemd/system/lancast-guard.service`(`Restart=always`、`RestartSec=5`、`WantedBy=multi-user.target`)，复制自身到`/usr/local/bin/lancast-guard`，`daemon-reload`+`enable`+`restart`；`--uninstall`反做。
 - **polkit 策略**：同时写`/usr/share/polkit-1/actions/com.xxjsynjd.lancast.approve.policy`，`auth_admin`，桌面 polkit agent 会弹系统认证框(密码/指纹，取决于系统 PAM 配置)——这是 Linux 上对标安卓锁屏验证、Windows Hello 的等价物。
@@ -173,7 +173,7 @@ journalctl -u lancast-guard -f      # 看日志
 遥控大屏那一端(接收端)的画面参数和 OSD，不碰系统设置、不需要 root。
 
 - **先选设备**：进 APP 自动广播`REMOTE?`到 UDP 15996(含 255.255.255.255 与本地/24广播)，接收端回`REMOTE_OK|<名字>|<IP>|<视频端口>|<版本>`，列成设备列表，点选进入遥控面板。
-- **遥控面板**：圆盘 D-pad(四方向扇区 + 中心「确定」)、菜单键、输入源切换(自动/手动)、返回键，三条滑条：亮度 0–200%、对比度 0–200%、音量 0–100%。
+- **遥控面板**：圆盘 D-pad(四方向扇区+中心「确定」)、菜单键、输入源切换(自动/手动)、返回键，三条滑条：亮度 0–200%、对比度 0–200%、音量 0–100%。
 - **接收端配合(1.1.0)**：新增`RemoteCtl`(UDP 15996)与`Osd`(自绘菜单)，渲染从 SurfaceView 直出改成`GlView`：MediaCodec 输出到 SurfaceTexture，OES 纹理过 shader 做亮度/对比度/饱和度，所以滑条真能改画面。
 - **协议**：`MENU/UP/DOWN/LEFT/RIGHT/OK/BACK`、`BR±/BR=n`、`CT±/CT=n`、`VOL±/VOL=n`、`INPUT:AUTO|MANUAL`，每条回`ACK|<cmd>`。
 - **OSD 交互**：菜单键开/关，上下选行，左右调值，确定确认；大屏接物理键鼠/遥控时`onKeyDown`同样走这套。
