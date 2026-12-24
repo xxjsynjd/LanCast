@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>LanCast 隐私政策</title>
+<link rel="stylesheet" href="https://miaoda.feishu.cn/fonts/css2?family=Noto+Sans+SC:wght@300;400;500;700&family=Noto+Serif+SC:wght@500;700&display=swap">
+<style>
+  :root{
+    --ink:#14181f;
+    --ink-2:#3d4654;
+    --ink-3:#6b7686;
+    --line:#e3e7ee;
+    --line-strong:#cfd6e2;
+    --bg:#f6f7f9;
+    --card:#ffffff;
+    --accent:#1f6feb;
+    --accent-soft:#eaf1ff;
+    --warn:#b45309;
+    --warn-bg:#fff8ec;
+    --warn-line:#f3d9a8;
+    --ok:#0f7b52;
+    --ok-bg:#eefaf4;
+    --ok-line:#bfe6d5;
+    --radius:14px;
+  }
+  *{box-sizing:border-box;}
+  html{-webkit-text-size-adjust:100%;}
+  body{
+    margin:0;
+    background:var(--bg);
+    color:var(--ink);
+    font-family:"Noto Sans SC","PingFang SC","Hiragino Sans GB","Microsoft YaHei",system-ui,-apple-system,"Segoe UI",sans-serif;
+    font-weight:400;
+    line-height:1.78;
+    font-size:16px;
+  }
+  a{color:var(--accent);text-decoration:none;}
+  a:hover{text-decoration:underline;}
+
+  /* ===== 页头 ===== */
+  .hero{
+    background:
+      radial-gradient(1100px 380px at 12% -10%, #dbe8ff 0%, rgba(219,232,255,0) 62%),
+      radial-gradient(900px 320px at 96% 0%, #e6f6ef 0%, rgba(230,246,239,0) 60%),
+      #fff;
+    border-bottom:1px solid var(--line);
+    padding:52px 24px 40px;
+  }
+  .hero-inner{max-width:1120px;margin:0 auto;}
+  .badge{
+    display:inline-flex;align-items:center;gap:8px;
+    padding:5px 12px;border-radius:999px;
+    background:var(--accent-soft);color:#134a9e;
+    font-size:12.5px;font-weight:500;letter-spacing:.02em;
+  }
+  .badge i{width:6px;height:6px;border-radius:50%;background:var(--accent);display:block;}
+  h1{
+    font-family:"Noto Serif SC","Songti SC",Georgia,serif;
+    font-size:clamp(28px,4.4vw,42px);
+    line-height:1.28;margin:18px 0 10px;letter-spacing:-.01em;
+  }
+  .sub{color:var(--ink-3);font-size:14.5px;margin:0;}
+  .sub b{color:var(--ink-2);font-weight:500;}
+  .pkg-row{display:flex;flex-wrap:wrap;gap:8px;margin-top:20px;}
+  .pkg{
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    font-size:12px;color:var(--ink-2);
+    background:#fff;border:1px solid var(--line-strong);
+    padding:5px 10px;border-radius:8px;
+  }
+
+  /* ===== 布局 ===== */
+  .wrap{
+    max-width:1120px;margin:0 auto;padding:36px 24px 96px;
+    display:grid;grid-template-columns:236px minmax(0,1fr);gap:40px;
+    align-items:start;
+  }
+  nav.toc{position:sticky;top:24px;}
+  nav.toc h2{
+    font-size:11.5px;letter-spacing:.14em;text-transform:uppercase;
+    color:var(--ink-3);font-weight:500;margin:0 0 12px;padding-left:12px;
+  }
+  nav.toc a{
+    display:block;padding:7px 12px;border-radius:8px;
+    color:var(--ink-2);font-size:13.5px;line-height:1.5;
+    border-left:2px solid transparent;margin-bottom:2px;
+  }
+  nav.toc a:hover{background:#eef1f6;text-decoration:none;color:var(--ink);}
+  nav.toc a.on{background:var(--accent-soft);color:#134a9e;border-left-color:var(--accent);font-weight:500;}
+  .toc-note{
+    margin-top:18px;padding:12px;border-radius:10px;background:#fff;
+    border:1px solid var(--line);font-size:12px;color:var(--ink-3);line-height:1.65;
+  }
+
+  main{min-width:0;}
+  section{
+    background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+    padding:26px 28px;margin-bottom:18px;
+    scroll-margin-top:20px;
+  }
+  section > h3{
+    font-family:"Noto Serif SC","Songti SC",Georgia,serif;
+    font-size:20px;margin:0 0 4px;line-height:1.4;letter-spacing:-.005em;
+  }
+  section > h3 .num{
+    font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+    font-size:12.5px;color:var(--accent);font-weight:500;
+    margin-right:10px;vertical-align:2px;
+  }
+  .lead{color:var(--ink-3);font-size:13.5px;margin:0 0 18px;}
+  p{margin:0 0 12px;color:var(--ink-2);}
+  p:last-child{margin-bottom:0;}
+  strong{color:var(--ink);font-weight:500;}
+  h4{
+    font-size:14px;margin:22px 0 10px;color:var(--ink);font-weight:500;
+    display:flex;align-items:center;gap:8px;flex-wrap:wrap;
+  }
+  h4 .tag{
+    font-family:ui-monospace,SFMono-Regular,Menlo,monospace;
+    font-size:11px;color:var(--ink-3);font-weight:400;
+    background:#f2f4f7;border:1px solid var(--line);padding:2px 7px;border-radius:6px;
+  }
+  ul{margin:0 0 12px;padding-left:20px;color:var(--ink-2);}
+  li{margin-bottom:6px;}
+  li > strong{color:var(--ink);}
+  code{
+    font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    font-size:12.5px;background:#f2f4f7;border:1px solid var(--line);
+    padding:1px 6px;border-radius:5px;color:#2b3442;word-break:break-all;
+  }
+
+  /* ===== 表格 ===== */
+  .tablewrap{overflow-x:auto;margin:0 0 6px;border:1px solid var(--line);border-radius:10px;}
+  table{border-collapse:collapse;width:100%;min-width:440px;font-size:13.5px;}
+  th,td{padding:10px 14px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line);}
+  thead th{
+    background:#f8f9fb;color:var(--ink-3);font-weight:500;font-size:12px;
+    letter-spacing:.04em;white-space:nowrap;
+  }
+  tbody tr:last-child td{border-bottom:none;}
+  td:first-child{width:52%;}
+  td code{font-size:12px;}
+
+  /* ===== 提示块 ===== */
+  .note{
+    border-radius:10px;padding:14px 16px;font-size:13.5px;line-height:1.7;
+    margin:16px 0 0;border:1px solid;
+  }
+  .note b{font-weight:500;}
+  .note.warn{background:var(--warn-bg);border-color:var(--warn-line);color:#7c4a09;}
+  .note.warn b{color:var(--warn);}
+  .note.ok{background:var(--ok-bg);border-color:var(--ok-line);color:#0b5c3e;}
+  .note.ok b{color:var(--ok);}
+
+  /* ===== 结尾 ===== */
+  footer{
+    max-width:1120px;margin:0 auto;padding:0 24px 80px;
+    color:var(--ink-3);font-size:13px;
+  }
+  footer .rule{height:1px;background:var(--line);margin-bottom:22px;}
+  footer .who{color:var(--ink-2);}
+  footer a{color:var(--accent);}
+
+  @media (max-width:880px){
+    .wrap{grid-template-columns:1fr;gap:22px;padding-top:26px;}
+    nav.toc{position:static;order:-1;}
+    nav.toc .toc-list{display:flex;flex-wrap:wrap;gap:6px;}
+    nav.toc a{
+      border-left:none;border:1px solid var(--line-strong);border-radius:999px;
+      padding:6px 12px;font-size:12.5px;background:#fff;
+    }
+    nav.toc a.on{background:var(--accent-soft);border-color:#bcd2f7;}
+    nav.toc h2{display:none;}
+    .toc-note{display:none;}
+    section{padding:22px 18px;}
+    .hero{padding:36px 20px 28px;}
+  }
+  @media print{
+    body{background:#fff;font-size:12pt;}
+    .hero{padding:0 0 16px;border-bottom:1px solid #000;}
+    nav.toc,.badge{display:none;}
+    .wrap{display:block;padding:0;}
+    section{border:none;padding:0 0 14px;margin-bottom:14px;break-inside:avoid;}
+    .note,.tablewrap{break-inside:avoid;}
+  }
+</style>
+</head>
+<body>
+
+<header class="hero">
+  <div class="hero-inner">
+    <span class="badge"><i></i>纯局域网 · 无账号 · 无云端</span>
+    <h1>LanCast 隐私政策</h1>
+    <p class="sub">更新日期 <b>2026-12-24</b>　·　适用版本 <b>接收端 1.5.0 / 遥控器 1.0.4 / 守护当前版</b></p>
+    <div class="pkg-row">
+      <span class="pkg">com.xxjsynjd.lancast</span>
+      <span class="pkg">com.xxjsynjd.lancast.remote</span>
+      <span class="pkg">com.xxjsynjd.languard</span>
+    </div>
+  </div>
+</header>
+
+<div class="wrap">
+  <nav class="toc">
+    <h2>目录</h2>
+    <div class="toc-list">
+      <a href="#s1" class="on">一、总则</a>
+      <a href="#s2">二、权限与用途</a>
+      <a href="#s3">三、本机保存的信息</a>
+      <a href="#s4">四、局域网内的可见性</a>
+      <a href="#s5">五、第三方组件</a>
+      <a href="#s6">六、未成年人</a>
+      <a href="#s7">七、政策变更</a>
+      <a href="#s8">八、联系方式</a>
+    </div>
+    <div class="toc-note">本页可直接打印为 PDF 提交（浏览器打印 → 另存为 PDF，版式已做打印适配）。</div>
+  </nav>
+
+  <main>
+    <section id="s1">
+      <h3><span class="num">01</span>总则</h3>
+      <p class="lead">这套应用做什么、不做什么，一句话说清。</p>
+      <p>LanCast 是一套纯局域网工具：电脑上的 OBS 通过输出插件，把节目画面与混音送到同一 Wi-Fi 下的平板、手机或大屏一体机；手机也可以反过来当遥控器。</p>
+      <p><strong>没有账号体系，没有云端服务器，没有广告 SDK、统计 SDK 或崩溃上报 SDK。</strong>画面与声音只在你的局域网内点对点传输，不经过任何第三方，不上传、不落地到云端、不在本机留下副本。</p>
+      <div class="note ok"><b>一句话版本：</b>它不能联网到我们这里，因为我们根本没有服务器。</div>
+    </section>
+
+    <section id="s2">
+      <h3><span class="num">02</span>各应用申请的权限及用途</h3>
+      <p class="lead">下表按三个安装包分别列出，与源码中的清单文件逐条对应，无遗漏、无多余。</p>
+
+      <h4>LanCast 接收端 <span class="tag">com.xxjsynjd.lancast</span></h4>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>权限</th><th>用途</th></tr></thead>
+          <tbody>
+            <tr><td><code>INTERNET</code></td><td>与发送端建立 TCP 连接接收画面与音频；同时响应遥控器的局域网指令</td></tr>
+            <tr><td><code>ACCESS_NETWORK_STATE</code></td><td>判断当前是否处于局域网、网络是否可用，用于连接失败时的提示与重连</td></tr>
+            <tr><td><code>WAKE_LOCK</code></td><td>投屏期间保持设备不休眠，避免熄屏导致解码与播放中断</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>接收端<strong>不申请</strong>相机、麦克风、位置、通讯录、短信、存储读写等权限。</p>
+
+      <h4>LanCast 遥控器 <span class="tag">com.xxjsynjd.lancast.remote</span></h4>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>权限</th><th>用途</th></tr></thead>
+          <tbody>
+            <tr><td><code>INTERNET</code></td><td>在同一局域网内发送 UDP 控制指令并接收回执</td></tr>
+            <tr><td><code>ACCESS_NETWORK_STATE</code></td><td>检测网络状态，无网时给出提示而不是空转</td></tr>
+            <tr><td><code>ACCESS_WIFI_STATE</code></td><td>读取 Wi-Fi 状态，用于局域网内发现可被遥控的接收端</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>遥控器<strong>不申请</strong>相机、麦克风、位置、存储等权限，也不读取任何个人文件。</p>
+
+      <h4>LanCast 守护 <span class="tag">com.xxjsynjd.languard</span></h4>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>权限</th><th>用途</th></tr></thead>
+          <tbody>
+            <tr><td><code>INTERNET</code></td><td>与接收端通信、维持链路</td></tr>
+            <tr><td><code>FOREGROUND_SERVICE</code></td><td>以前台服务方式常驻，系统通知栏会持续显示运行状态</td></tr>
+            <tr><td><code>SYSTEM_ALERT_WINDOW</code></td><td>在接收端画面上显示极简的输入源信息浮层（可用一次、几秒后自动淡出）</td></tr>
+            <tr><td><code>USE_FULL_SCREEN_INTENT</code></td><td>链路异常时以全屏通知提醒，便于在投屏现场第一时间看到</td></tr>
+            <tr><td><code>RECEIVE_BOOT_COMPLETED</code></td><td>开机后按用户设置恢复守护状态，避免每次手动拉起</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>以上权限均在系统授权框内由你逐项确认，可随时在系统设置中撤销；撤销后对应功能不可用，其余功能不受影响。</p>
+    </section>
+
+    <section id="s3">
+      <h3><span class="num">03</span>本机保存的信息</h3>
+      <p class="lead">只有运行必需的几项配置，全部躺在应用私有目录里。</p>
+      <p>应用仅在本机私有目录（<code>/data/data/&lt;包名&gt;/</code>）保存运行所需的少量配置，例如设备名称、最近一次连接的接收端、界面偏好、音量与输入源的最后选择。</p>
+      <p>这些数据<strong>不导出、不同步、不上传</strong>，卸载应用即全部删除。应用不申请存储权限，不读写你的照片、文档或其他应用的数据。</p>
+    </section>
+
+    <section id="s4">
+      <h3><span class="num">04</span>局域网内的可见性（请知悉）</h3>
+      <p class="lead">这一段是主动披露，宁可你现在知道，也不要事后被问住。</p>
+      <ul>
+        <li><strong>接收端</strong>通过 UDP 15996 端口响应 <code>REMOTE?</code> 探测，以便遥控器发现它。这意味着<strong>同一局域网内的设备可以探测到本机存在</strong>，并可能尝试发送控制指令。该端口只接受控制命令，不提供画面之外的任何数据；不在可信网络时，请关闭接收端应用。</li>
+        <li><strong>发送端</strong>（OBS 输出插件）不监听任何端口，只主动连接接收端。</li>
+        <li>链路为明文传输，<strong>未做加密</strong>。请仅在可信的家庭或办公局域网内使用，不要在公共 Wi-Fi 下投送涉及隐私的画面。</li>
+      </ul>
+      <div class="note warn"><b>安全提示：</b>本工具按“自己家里的局域网”这个前提设计。公共网络、酒店 Wi-Fi、展会现场等环境不属于设计场景。</div>
+    </section>
+
+    <section id="s5">
+      <h3><span class="num">05</span>第三方组件</h3>
+      <p class="lead">页内“开放源代码许可”即按此表列示。</p>
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>组件</th><th>用途 / 许可证</th></tr></thead>
+          <tbody>
+            <tr><td>OBS Studio / libobs</td><td>发送端作为 OBS 输出插件运行 · GNU GPL v2</td></tr>
+            <tr><td>Android MediaCodec / SurfaceView</td><td>接收端 H.264 硬解与画面呈现 · Apache License 2.0</td></tr>
+            <tr><td>AndroidX / Android SDK</td><td>应用框架 · Apache License 2.0</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p>本项目不集成任何广告、统计、推送或社交分享 SDK。</p>
+    </section>
+
+    <section id="s6">
+      <h3><span class="num">06</span>未成年人</h3>
+      <p>本应用不含内容推荐、社交或付费功能，不面向未成年人专门设计，也不会收集任何年龄信息。</p>
+    </section>
+
+    <section id="s7">
+      <h3><span class="num">07</span>政策变更</h3>
+      <p>如权限或数据处理方式发生变化，本文件会同步更新并在仓库提交记录中可查，更新日期随之上调。</p>
+    </section>
+
+    <section id="s8">
+      <h3><span class="num">08</span>联系方式</h3>
+      <p>问题、漏洞与隐私相关反馈，请提交至 GitHub 仓库的 Issues：<a href="https://github.com/xxjsynjd/LanCast" target="_blank" rel="noopener">github.com/xxjsynjd/LanCast</a></p>
+    </section>
+  </main>
+</div>
+
+<footer>
+  <div class="rule"></div>
+  <p class="who">LanCast 接收端 / 遥控器 / 守护　·　作者：沈诗淳（<a href="https://github.com/xxjsynjd" target="_blank" rel="noopener">xxjsynjd</a>）　·　本政策自 2026-12-24 起生效</p>
+</footer>
+
+<script>
+  // 目录高亮：滚动到哪个章节就点亮对应条目
+  (function () {
+    var links = Array.prototype.slice.call(document.querySelectorAll('nav.toc a'));
+    var sections = links.map(function (a) {
+      return document.querySelector(a.getAttribute('href'));
+    }).filter(Boolean);
+
+    function activate(id) {
+      links.forEach(function (a) {
+        a.classList.toggle('on', a.getAttribute('href') === '#' + id);
+      });
+    }
+
+    if ('IntersectionObserver' in window) {
+      var io = new IntersectionObserver(function (entries) {
+        var visible = entries
+          .filter(function (e) { return e.isIntersecting; })
+          .sort(function (a, b) { return b.intersectionRatio - a.intersectionRatio; });
+        if (visible.length) activate(visible[0].target.id);
+      }, { rootMargin: '-10% 0px -70% 0px', threshold: [0.01, 0.25, 0.6] });
+      sections.forEach(function (s) { io.observe(s); });
+    }
+
+    links.forEach(function (a) {
+      a.addEventListener('click', function () { activate(a.getAttribute('href').slice(1)); });
+    });
+  })();
+</script>
+</body>
+</html>
