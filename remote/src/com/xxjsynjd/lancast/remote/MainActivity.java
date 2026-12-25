@@ -35,6 +35,14 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        /* 首次启动先过隐私政策：同意前留空页、不搜设备、不发任何请求 */
+        if (!Privacy.agreed(this)) {
+            TextView blank = new TextView(this);
+            blank.setBackgroundColor(0xFF0F0F12);
+            setContentView(blank);
+            Privacy.gate(this);
+            return;
+        }
         getWindow().setStatusBarColor(0xFF0F0F12);
 
         LinearLayout root = new LinearLayout(this);

@@ -84,6 +84,14 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        /* 首次启动先过隐私政策：同意前留空页、不联网、不启动任何服务 */
+        if (!Privacy.agreed(this)) {
+            TextView blank = new TextView(this);
+            blank.setBackgroundColor(0xFF101010);
+            setContentView(blank);
+            Privacy.gate(this);
+            return;
+        }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN,
                 WindowManager.LayoutParams.FLAG_FULLSCREEN);
@@ -1587,6 +1595,7 @@ public class MainActivity extends Activity implements GlView.Listener, Osd.Host 
 
     @Override
     public boolean onKeyDown(int keyCode, android.view.KeyEvent e) {
+        if (osd == null) return super.onKeyDown(keyCode, e);   /* 隐私弹窗阶段还没建 OSD */
         String a = null;
         if (keyCode == android.view.KeyEvent.KEYCODE_DPAD_UP) a = "UP";
         else if (keyCode == android.view.KeyEvent.KEYCODE_DPAD_DOWN) a = "DOWN";
