@@ -15,7 +15,13 @@ OUT="$HERE/out"
 WORK="$HERE/build"
 # 版本号唯一来源：AndroidManifest.xml 的 versionName
 VER="$(grep -o 'android:versionName="[^"]*"' "$APP/AndroidManifest.xml" | head -1 | cut -d'"' -f2)"
-KS="$HERE/lancast.keystore"
+# 签名密钥：必须和「已经装在别人机器上的那个版本」同钥匙，否则覆盖安装直接
+# 报 INSTALL_FAILED_UPDATE_INCOMPATIBLE。接收端 1.5.0 及更早用的是 CamStream
+# 的 camstream.keystore；1.5.1 误用了 12-25 新建的 lancast.keystore（DN 一模一样、
+# 密钥不同），所以老用户装 1.5.1 全卡在签名冲突上。这里默认回到 camstream 那把，
+# 要换钥匙请用 LANCAST_KS 显式指定。
+KS="${LANCAST_KS:-$HERE/../CamStream/android/camstream.keystore}"
+[ -f "$KS" ] || KS="$HERE/camstream.keystore"
 
 rm -rf "$WORK" "$OUT"
 mkdir -p "$WORK/classes" "$WORK/dex" "$OUT"
@@ -68,13 +74,13 @@ PY
 
 echo "==> 6/6 签名"
 if [ ! -f "$KS" ]; then
-  "$JAVA_HOME/bin/keytool" -genkeypair -v \
-    -keystore "$KS" -alias camstream \
-    -keyalg RSA -keysize 2048 -validity 10000 \
-    -storepass camstream -keypass camstream \
-    -dname "CN=CamStream, OU=Termux, O=xxjsynjd, L=Shanghai, C=CN" >/dev/null 2>&1
-  echo "   已生成签名密钥 $KS"
+  # 绝不自动生成：以前这里缺钥匙就现造一把，造出来的钥匙必然和已发布版本对不上，
+  # 用户装新版就会报签名冲突。宁可直接失败。
+  echo "   找不到签名密钥：$KS" >&2
+  echo "   请确认 CamStream/android/camstream.keystore 存在，或用 LANCAST_KS 指定" >&2
+  exit 1
 fi
+echo "   使用密钥：$KS"
 
 "$BT/apksigner" sign \
   --ks "$KS" --ks-pass pass:camstream --key-pass pass:camstream \
